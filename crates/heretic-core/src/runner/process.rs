@@ -3,7 +3,8 @@
 //! Agent CLIs spawn children of their own (shells, language servers, test
 //! runners), so cancellation has to reach the whole process tree — killing only
 //! the direct child leaves orphans holding the worktree open. On Unix we put each
-//! agent in its own process group and signal the group.
+//! agent in its own process group and signal the group, and [`super::leftovers`]
+//! stops what had moved to a group of its own.
 
 use super::command::AgentCommand;
 use super::stream::{parse_line, AgentEvent, OutputFormat};
@@ -145,9 +146,15 @@ pub async fn run_agent(
     // Own process group, so cancellation can reach the agent's children.
     #[cfg(unix)]
     process.process_group(0);
+    #[cfg(unix)]
+    let marker = uuid::Uuid::new_v4().to_string();
+    #[cfg(unix)]
+    process.env(super::leftovers::MARKER, &marker);
 
     let mut child = process.spawn()?;
     let pid = child.id();
+    #[cfg(unix)]
+    let watch = pid.map(|pid| super::leftovers::Watch::start(pid, marker));
 
     if command.prompt_via_stdin {
         if let Some(mut stdin) = child.stdin.take() {
@@ -245,6 +252,18 @@ pub async fn run_agent(
         }
     }
 
+    #[cfg(unix)]
+    if let Some(watch) = watch {
+        let left = watch.finish().await;
+        if left > 0 {
+            let notice = AgentEvent::Raw {
+                text: format!("Stopped {left} process(es) the agent left running."),
+            };
+            let _ = sink.send(notice.clone()).await;
+            transcript.push(notice);
+        }
+    }
+
     let exit_code = exit_status.and_then(|status| status.code());
     let completion = if cancelled {
         Completion::Cancelled
@@ -327,6 +346,32 @@ mod tests {
         run_agent(command, "", Path::new("."), timeout, cancel, tx)
             .await
             .expect("agent should spawn")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_the_agent_leaves_running_is_stopped() {
+        // Job control gives the background loop its own group, as an agent's
+        // shell does; its output is elsewhere, so the agent itself can end.
+        let outcome = run(
+            shell_command(
+                "set -m; /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&1 & echo pid=$!; sleep 1",
+            ),
+            CancelToken::new(),
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome.completion, Completion::Succeeded);
+        let tail = outcome.tail(10);
+        assert!(tail.contains("the agent left running"), "{tail}");
+        let pid: i32 = tail
+            .lines()
+            .find_map(|line| line.strip_prefix("pid="))
+            .and_then(|pid| pid.parse().ok())
+            .expect("the script printed its child's pid");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} is still running");
     }
 
     #[tokio::test]

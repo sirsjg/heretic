@@ -508,6 +508,8 @@ export interface RunRecord {
   /** The work lives in Heretic's own clone, so there is nowhere to merge it. */
   managed_clone?: boolean;
   pr_url?: string | null;
+  /** What a person has to do before the approved work is merged. */
+  before_merge?: string[];
   changes: ChangeSummary;
   result?: RunResult | null;
   /** Tokens, time and spend per agent stage, in the order the stages ran. */

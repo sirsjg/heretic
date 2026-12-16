@@ -202,6 +202,8 @@ pub struct RunOutcome {
     pub comment_error: Option<String>,
     /// What the reviewer still wanted when the run ran out of attempts.
     pub review_notes: Option<String>,
+    /// What an approving reviewer left for a person to do before merging.
+    pub before_merge: Vec<String>,
 }
 
 /// A run as stored and shown in the UI.
@@ -254,6 +256,9 @@ pub struct RunRecord {
     /// What the reviewer still wanted, for a later run to pick up.
     #[serde(default)]
     pub review_notes: Option<String>,
+    /// What a person has to do before the approved work is merged.
+    #[serde(default)]
+    pub before_merge: Vec<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
     /// The question the run is paused on, when its status is `Waiting`.
@@ -364,6 +369,11 @@ pub trait Workspace: Send + Sync {
 
     /// Commit the work. Returns false when there was nothing to commit.
     async fn commit(&self, message: &str) -> Result<bool, BoardError>;
+
+    /// Whether [`integrate`](Self::integrate) will merge the work.
+    fn merges(&self) -> bool {
+        false
+    }
 
     /// Integrate the work according to the project's setting. A no-op when the
     /// project is configured to leave branches alone.

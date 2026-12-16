@@ -81,6 +81,13 @@ fn pull_request_body(number: Option<&str>, run: &RunRecord) -> String {
     if let Some(number) = number {
         body.push_str(&format!("For {number}.\n\n"));
     }
+    if !run.before_merge.is_empty() {
+        let steps = crate::prompt::checklist(&run.before_merge);
+        body.push_str(&format!(
+            "## Before merging\n\n{}\n",
+            crate::github::without_mentions(&steps)
+        ));
+    }
     let said = last_words(run, Role::Implementer);
     if let Some(said) = said.filter(|said| !said.is_empty()) {
         let said: String = said.chars().take(50_000).collect();
@@ -140,6 +147,10 @@ impl Workspace for GitWorkspace {
             return Ok(false);
         }
         Ok(worktree::commit_all(&self.path, message).await?)
+    }
+
+    fn merges(&self) -> bool {
+        self.branch.is_some() && self.integration == Integration::Merge
     }
 
     async fn integrate(&self) -> Result<(), BoardError> {
@@ -516,6 +527,7 @@ impl Engine {
             managed_clone: false,
             pr_url: None,
             review_notes: None,
+            before_merge: Vec::new(),
             worktree_path: None,
             question: None,
             landing: Landing::Nothing,
@@ -705,6 +717,7 @@ impl Engine {
         self.update(&run_id, |run| {
             run.landing = landing;
             run.review_notes = outcome.review_notes;
+            run.before_merge = outcome.before_merge;
         })
         .await;
         let open_pr = outcome.result.succeeded()
@@ -1325,6 +1338,7 @@ mod tests {
             managed_clone: false,
             pr_url: None,
             review_notes: None,
+            before_merge: Vec::new(),
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,
@@ -1355,6 +1369,9 @@ mod tests {
         assert_eq!(title, "Fix — the thing");
         let body = pull_request_body(number, &run);
         assert!(body.starts_with("For #12.\n\nFixed it"));
+        run.before_merge = vec!["Run the audit on DEV".into()];
+        let listed = pull_request_body(number, &run);
+        assert!(listed.contains("## Before merging\n\n- [ ] Run the audit on DEV\n"));
         assert!(!body.contains("@jo"));
         assert!(body.contains("did not finish cleanly"));
         assert_eq!(split_issue_title("Plain — title").0, None);

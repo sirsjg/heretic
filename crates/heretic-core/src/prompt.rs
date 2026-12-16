@@ -150,7 +150,8 @@ unless you find it to be wrong, and say so if you do.\n\n{}\n",
     if let Some(notes) = revision_notes.filter(|n| !n.trim().is_empty()) {
         out.push_str(&format!(
             "\n## Changes requested by review\n\nYour previous attempt was reviewed and \
-sent back. Address every point below; do not start over.\n\n{}\n",
+sent back. Address every point below; do not start over. Leave anything marked \
+`BEFORE MERGE:` to a person.\n\n{}\n",
             notes.trim()
         ));
     }
@@ -173,10 +174,32 @@ a check that genuinely exercises your change.
 - Do not update the task board — that is handled for you.
 - If something blocks you, stop and explain the blocker rather than guessing or \
 working around it with a hack.
+- Some of a task may need what you do not have: access to a live system, real \
+customer data, someone's approval. Do the rest, and say in your summary what a \
+person still has to do. Do not build tooling to stand in for it.
+- Stop any servers and containers you start.
 ",
     );
 
     out
+}
+
+/// Prompt for a revision by an implementer that still has its own conversation,
+/// so it needs only what it has not seen.
+pub fn revision_prompt(revision_notes: &str) -> String {
+    format!(
+        "Your work was reviewed and sent back. Address every point below that a change in \
+this repository can settle; do not start over. Leave anything marked `BEFORE MERGE:` to a \
+person. The same rules as before apply.
+
+## Changes requested by review
+
+{}
+
+Verify your changes, then finish with a short summary of the whole task as it now stands, \
+not only of this round: what changed, what you ran, and the result.",
+        revision_notes.trim()
+    )
 }
 
 /// Prompt for the review stage. Asks for a machine-readable verdict on the last line.
@@ -208,6 +231,19 @@ Check, in this order:
 
 You may read files in the repository for context, but do not modify anything.
 
+## What is worth sending back
+
+Request changes only for problems the implementer can fix by editing this repository: \
+a criterion the code does not meet, a guardrail breach, a bug this change introduces or \
+leaves in what it set out to fix. Mention anything smaller as a suggestion, without \
+holding the work for it.
+
+The implementer has no access to live systems, real customer data or anyone's approval. \
+When the task needs one of those, do not send the work back for it, however important it \
+is. Put each on a line of its own, which Heretic passes to the person who merges:
+
+BEFORE MERGE: what has to be done, and what result is needed
+
 ## Your answer
 
 Write a short review: what is right, what is wrong, and for each problem the file \
@@ -219,7 +255,8 @@ Then end your response with the verdict on its own final line, exactly one of:
 VERDICT: approve
 VERDICT: request_changes
 
-Approve only if you would be willing to merge this as it stands. If the diff is \
+Approve only if you would be willing to merge the code as it stands, once any \
+BEFORE MERGE steps are done. If the diff is \
 empty or does not address the task, request changes.",
         brief = context.brief(),
         summary = if implementer_summary.trim().is_empty() {
@@ -400,6 +437,35 @@ pub fn parse_verdict(text: &str) -> Verdict {
     verdict
 }
 
+/// What a reviewer left for a person to do before the work is merged.
+pub fn parse_before_merge(text: &str) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let cleaned = line
+            .trim()
+            .trim_start_matches(['#', '*', '-', '>', '`', ' ']);
+        let Some(label) = cleaned.get(..13) else {
+            continue;
+        };
+        if !label.eq_ignore_ascii_case("BEFORE MERGE:") {
+            continue;
+        }
+        let step = cleaned[13..]
+            .trim_start_matches(['*', '`', ' '])
+            .trim_end()
+            .to_string();
+        if !step.is_empty() && !steps.contains(&step) {
+            steps.push(step);
+        }
+    }
+    steps
+}
+
+/// Steps as a Markdown task list.
+pub fn checklist(steps: &[String]) -> String {
+    steps.iter().map(|step| format!("- [ ] {step}\n")).collect()
+}
+
 /// The prompt for a role, given the material available at that point in the run.
 pub fn prompt_for(
     role: Role,
@@ -503,6 +569,22 @@ mod tests {
         let prompt = implementer_prompt(&context(), None, None);
         assert!(prompt.contains("Do not update the task board"));
         assert!(prompt.contains("Do not commit"));
+    }
+
+    #[test]
+    fn steps_for_a_person_are_read_from_a_review() {
+        let review = "Good.\n\nBEFORE MERGE: Run `audit:secrets` on DEV; expect exit code 0.\n\
+- **Before merge:** Ask the owner.\nBEFORE MERGE:\nBefore merging, think.\n\
+BEFORE MERGE: Ask the owner.\nÉté\nVERDICT: approve";
+        assert_eq!(
+            parse_before_merge(review),
+            vec![
+                "Run `audit:secrets` on DEV; expect exit code 0.",
+                "Ask the owner."
+            ]
+        );
+        assert_eq!(parse_verdict(review), Verdict::Approved);
+        assert!(reviewer_prompt(&context(), "d", "s").contains("BEFORE MERGE:"));
     }
 
     #[test]

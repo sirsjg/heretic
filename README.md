@@ -75,7 +75,7 @@ are starting today, start with Heretic.
   *Waiting for you*, until you answer, and the stage then reruns with your
   answer in hand.
 - **Puts the thinking where you want it.** Each model profile can set a
-  reasoning effort — a thinking budget for Claude Code, `model_reasoning_effort`
+  reasoning effort — `--effort` for Claude Code, `model_reasoning_effort`
   for Codex, `reasoningEffort` for OpenCode hosts — so the reviewer can think
   hard while the implementation grind stays fast.
 
@@ -140,6 +140,15 @@ A run that stops short keeps its work on its branch. **Continue** runs the task
 again from there, with the reviewer's outstanding notes and the project's
 current settings; **Run** on the board does the same. Discard the work first to
 start over. Changing **Send back at most** affects runs started afterwards.
+
+Work goes back only for what the implementer can fix in the repository. A step
+that needs a person, such as an audit against a live system, is listed under
+**Before merging** on the run and in its pull request instead. A project set to
+merge by itself stops and leaves such work on its branch.
+
+With Yolo mode on, Claude Code keeps its conversation from one round of review to
+the next. When any agent finishes or is stopped, Heretic also stops processes it
+left running; containers it started are not covered.
 
 An unreadable review verdict is never treated as approval.
 

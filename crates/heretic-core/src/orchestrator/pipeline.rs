@@ -7,7 +7,7 @@ use super::types::{
     AgentExecutor, Board, RunFeedItem, RunOutcome, RunProgress, RunResult, RunStage, StageStats,
     Workspace,
 };
-use crate::config::{ModelProfile, Pipeline, Role};
+use crate::config::{ModelProfile, Pipeline, Role, RunnerKind};
 use crate::model::TaskStatus;
 use crate::prompt::{self, QuestionRound, TaskContext, Verdict};
 use crate::runner::{
@@ -37,6 +37,62 @@ impl RunConfig {
 /// A stage that keeps asking is not converging, and every question costs a
 /// full re-run of the agent.
 const MAX_QUESTIONS_PER_STAGE: usize = 3;
+
+/// An implementer's conversation, carried from one round to the next so that a
+/// revision does not begin by reading everything again.
+struct Session {
+    id: String,
+    /// What earlier rounds cost. A resumed Claude session reports its running
+    /// total, not the round's own share.
+    spent: Option<(f64, Vec<ModelTokenUsage>)>,
+}
+
+impl Session {
+    /// A new session, when the backend and its arguments allow one.
+    fn open(profile: &ModelProfile) -> Option<Self> {
+        let managed = ["--session-id", "--resume", "-r", "--continue", "-c"];
+        let taken = profile.extra_args.iter().any(|arg| {
+            let name = arg.split('=').next().unwrap_or(arg);
+            managed.contains(&name) || name == "--no-session-persistence"
+        });
+        (profile.runner == RunnerKind::ClaudeCode && !taken).then(|| Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            spent: None,
+        })
+    }
+
+    fn profile(&self, base: &ModelProfile, resume: bool) -> ModelProfile {
+        let mut profile = base.clone();
+        let flag = if resume { "--resume" } else { "--session-id" };
+        profile.extra_args.extend([flag.into(), self.id.clone()]);
+        profile
+    }
+
+    /// Turn a running total into this round's share.
+    fn settle(&mut self, stats: &mut StageStats) {
+        let Some(total) = stats.cost_usd else { return };
+        let models = stats.models.clone();
+        if let Some((spent, before)) = &self.spent {
+            // A total that fell was never a running one.
+            if total >= *spent {
+                stats.cost_usd = Some(total - spent);
+                for model in &mut stats.models {
+                    let Some(earlier) = before.iter().find(|m| m.model == model.model) else {
+                        continue;
+                    };
+                    model.usage = model.usage.since(&earlier.usage);
+                    model.cost_usd = model
+                        .cost_usd
+                        .map(|cost| (cost - earlier.cost_usd.unwrap_or(0.0)).max(0.0));
+                }
+                stats
+                    .models
+                    .retain(|m| !m.usage.is_zero() || m.cost_usd.is_some_and(|cost| cost > 0.0));
+            }
+        }
+        self.spent = Some((total, models));
+    }
+}
 
 /// Run one task to completion.
 ///
@@ -148,6 +204,9 @@ pub async fn execute_run(
     let mut revision_notes: Option<String> = config.resume.clone();
     let mut unresolved: Option<String> = None;
     let mut implementer_summary = String::new();
+    let mut before_merge: Vec<String> = Vec::new();
+    // A stage that stops to ask is run again whole, so it keeps no session.
+    let mut session: Option<Session> = None;
 
     let outcome_result = loop {
         if cancel.is_cancelled() {
@@ -157,20 +216,71 @@ pub async fn execute_run(
         let prompt =
             prompt::implementer_prompt(&context, brief.as_deref(), revision_notes.as_deref());
 
-        match run_stage_conversing(
-            RunStage::Implementing,
-            Role::Implementer,
-            &implementer,
-            &prompt,
-            may_ask,
-            workspace,
-            executor,
-            &cancel,
-            &progress,
-            &mut answers,
-        )
-        .await
-        {
+        // A later round picks the conversation up where it stopped.
+        let mut worked = None;
+        if let (Some(session), Some(notes)) = (session.as_mut(), revision_notes.as_deref()) {
+            let resumed = run_stage(
+                RunStage::Implementing,
+                Role::Implementer,
+                &session.profile(&implementer, true),
+                &prompt::revision_prompt(notes),
+                workspace,
+                executor,
+                &cancel,
+                &progress,
+                Some(session),
+            )
+            .await;
+            match resumed {
+                StageResult::Failed(reason) if reason.contains(NO_SESSION) => {
+                    note(
+                        &progress,
+                        "The earlier conversation is gone; starting a new one",
+                    )
+                    .await;
+                }
+                other => worked = Some(other),
+            }
+        }
+        let worked = match worked {
+            Some(worked) => worked,
+            None if may_ask => {
+                run_stage_conversing(
+                    RunStage::Implementing,
+                    Role::Implementer,
+                    &implementer,
+                    &prompt,
+                    may_ask,
+                    workspace,
+                    executor,
+                    &cancel,
+                    &progress,
+                    &mut answers,
+                )
+                .await
+            }
+            None => {
+                session = Session::open(&implementer);
+                let profile = match &session {
+                    Some(session) => session.profile(&implementer, false),
+                    None => implementer.clone(),
+                };
+                run_stage(
+                    RunStage::Implementing,
+                    Role::Implementer,
+                    &profile,
+                    &prompt,
+                    workspace,
+                    executor,
+                    &cancel,
+                    &progress,
+                    session.as_mut(),
+                )
+                .await
+            }
+        };
+
+        match worked {
             StageResult::Ok(summary) => {
                 implementer_summary = summary.unwrap_or_default();
             }
@@ -235,7 +345,10 @@ pub async fn execute_run(
         };
 
         match prompt::parse_verdict(&review_text) {
-            Verdict::Approved => break RunResult::Completed,
+            Verdict::Approved => {
+                before_merge = prompt::parse_before_merge(&review_text);
+                break RunResult::Completed;
+            }
             Verdict::Unclear => {
                 break RunResult::NeedsAttention {
                     reason: "The reviewer did not give a clear verdict.".into(),
@@ -337,6 +450,27 @@ pub async fn execute_run(
             .await;
         }
 
+        // Nothing merges by itself while a person still has something to do first.
+        if workspace.merges() && !before_merge.is_empty() {
+            let mut outcome = finish(
+                board,
+                &task_id,
+                Some(&implementer_name),
+                RunResult::NeedsAttention {
+                    reason: format!(
+                        "The code passed review, but was not merged: a person has steps to do first.\n\n{}",
+                        prompt::checklist(&before_merge)
+                    ),
+                },
+                revisions,
+                changes,
+                &implementer_summary,
+            )
+            .await;
+            outcome.before_merge = before_merge;
+            return outcome;
+        }
+
         if let Err(error) = workspace.integrate().await {
             return finish(
                 board,
@@ -363,6 +497,13 @@ pub async fn execute_run(
             .await;
     }
 
+    if !before_merge.is_empty() {
+        implementer_summary = format!(
+            "{}\n\n**Before merging**\n\n{}",
+            implementer_summary.trim(),
+            prompt::checklist(&before_merge)
+        );
+    }
     let mut outcome = finish(
         board,
         &task_id,
@@ -374,8 +515,12 @@ pub async fn execute_run(
     )
     .await;
     outcome.review_notes = unresolved;
+    outcome.before_merge = before_merge;
     outcome
 }
+
+/// What Claude Code says when asked to resume a session it does not have.
+const NO_SESSION: &str = "No conversation found";
 
 enum StageResult {
     Ok(Option<String>),
@@ -413,6 +558,7 @@ async fn run_stage_conversing(
             executor,
             cancel,
             progress,
+            None,
         )
         .await;
     }
@@ -430,6 +576,7 @@ async fn run_stage_conversing(
             executor,
             cancel,
             progress,
+            None,
         )
         .await;
 
@@ -494,6 +641,7 @@ async fn run_stage(
     executor: &dyn AgentExecutor,
     cancel: &CancelToken,
     progress: &mpsc::Sender<RunProgress>,
+    session: Option<&mut Session>,
 ) -> StageResult {
     let agent_name = profile.agent_name(role);
     let _ = progress
@@ -565,11 +713,11 @@ async fn run_stage(
             StageResult::Failed(reason)
         }
         Ok(outcome) => {
-            let _ = progress
-                .send(RunProgress::StageStats(stage_stats(
-                    stage, role, profile, &outcome,
-                )))
-                .await;
+            let mut stats = stage_stats(stage, role, profile, &outcome);
+            if let Some(session) = session {
+                session.settle(&mut stats);
+            }
+            let _ = progress.send(RunProgress::StageStats(stats)).await;
 
             let summary = outcome.final_message().or_else(|| {
                 let tail = outcome.tail(20);
@@ -775,6 +923,7 @@ async fn finish(
         summary,
         comment_error,
         review_notes: None,
+        before_merge: Vec::new(),
     }
 }
 
@@ -1006,6 +1155,7 @@ mod tests {
         integrated: Arc<Mutex<bool>>,
         commit_fails: bool,
         integrate_fails: bool,
+        merges: bool,
     }
 
     impl FakeWorkspace {
@@ -1022,6 +1172,7 @@ mod tests {
                 integrated: Arc::new(Mutex::new(false)),
                 commit_fails: false,
                 integrate_fails: false,
+                merges: false,
             }
         }
 
@@ -1054,6 +1205,10 @@ mod tests {
             Ok(true)
         }
 
+        fn merges(&self) -> bool {
+            self.merges
+        }
+
         async fn integrate(&self) -> Result<(), super::super::types::BoardError> {
             if self.integrate_fails {
                 return Err(super::super::types::BoardError("merge conflict".into()));
@@ -1069,12 +1224,16 @@ mod tests {
         /// Queued outcomes per role, consumed in order.
         script: Arc<Mutex<HashMap<Role, Vec<StageScript>>>>,
         prompts: Arc<Mutex<Vec<(Role, String)>>>,
+        args: Arc<Mutex<Vec<RoleArgs>>>,
     }
+
+    type RoleArgs = (Role, Vec<String>);
 
     #[derive(Clone)]
     enum StageScript {
         Says(String),
         Exits(i32),
+        LosesSession,
         NotInstalled,
         Hangs,
     }
@@ -1101,6 +1260,16 @@ mod tests {
                 .collect()
         }
 
+        fn args_for(&self, role: Role) -> Vec<Vec<String>> {
+            self.args
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(r, _)| *r == role)
+                .map(|(_, args)| args.clone())
+                .collect()
+        }
+
         fn call_count(&self, role: Role) -> usize {
             self.prompts_for(role).len()
         }
@@ -1110,7 +1279,7 @@ mod tests {
     impl AgentExecutor for ScriptedExecutor {
         async fn execute(
             &self,
-            _profile: &ModelProfile,
+            profile: &ModelProfile,
             role: Role,
             prompt: &str,
             _working_dir: &Path,
@@ -1121,6 +1290,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((role, prompt.to_string()));
+            self.args
+                .lock()
+                .unwrap()
+                .push((role, profile.extra_args.clone()));
 
             let step = {
                 let mut script = self.script.lock().unwrap();
@@ -1146,6 +1319,14 @@ mod tests {
                         transcript: Vec::new(),
                     })
                 }
+                StageScript::LosesSession => Ok(AgentOutcome {
+                    completion: Completion::Failed,
+                    exit_code: Some(1),
+                    duration: Duration::from_millis(1),
+                    transcript: vec![AgentEvent::Raw {
+                        text: "No conversation found with session ID: s".into(),
+                    }],
+                }),
                 StageScript::Exits(code) => Ok(AgentOutcome {
                     completion: Completion::Failed,
                     exit_code: Some(code),
@@ -1467,6 +1648,144 @@ mod tests {
         assert!(board.blockers_set()[0].starts_with("Heretic:"));
         // Nothing is merged when review never passed.
         assert!(!*workspace.integrated.lock().unwrap());
+    }
+
+    const APPROVED_WITH_A_STEP: &str =
+        "Good.\nBEFORE MERGE: Run the audit on DEV.\nVERDICT: approve";
+
+    #[tokio::test]
+    async fn steps_for_a_person_do_not_send_the_work_back() {
+        let board = FakeBoard::default();
+        let workspace = FakeWorkspace::with_changes();
+        let executor =
+            ScriptedExecutor::with(Role::Implementer, vec![StageScript::Says("Done.".into())]).and(
+                Role::Reviewer,
+                vec![StageScript::Says(APPROVED_WITH_A_STEP.into())],
+            );
+        let (outcome, _) = run(
+            config(Pipeline::default(), &[Role::Implementer, Role::Reviewer]),
+            &board,
+            &workspace,
+            &executor,
+            CancelToken::new(),
+        )
+        .await;
+
+        assert_eq!(outcome.result, RunResult::Completed);
+        assert_eq!(executor.call_count(Role::Implementer), 1);
+        assert_eq!(outcome.before_merge, vec!["Run the audit on DEV."]);
+        assert!(outcome.summary.contains("- [ ] Run the audit on DEV."));
+    }
+
+    #[tokio::test]
+    async fn work_is_not_merged_while_a_person_has_steps_to_do() {
+        let board = FakeBoard::default();
+        let workspace = FakeWorkspace {
+            merges: true,
+            ..FakeWorkspace::with_changes()
+        };
+        let executor =
+            ScriptedExecutor::with(Role::Implementer, vec![StageScript::Says("Done.".into())]).and(
+                Role::Reviewer,
+                vec![StageScript::Says(APPROVED_WITH_A_STEP.into())],
+            );
+        let (outcome, _) = run(
+            config(Pipeline::default(), &[Role::Implementer, Role::Reviewer]),
+            &board,
+            &workspace,
+            &executor,
+            CancelToken::new(),
+        )
+        .await;
+
+        assert!(matches!(outcome.result, RunResult::NeedsAttention { .. }));
+        assert!(outcome.summary.contains("Run the audit on DEV."));
+        assert_eq!(workspace.commits.lock().unwrap().len(), 1);
+        assert!(!*workspace.integrated.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_revision_continues_the_same_claude_session() {
+        let board = FakeBoard::default();
+        let workspace = FakeWorkspace::with_changes();
+        let script = |second| {
+            ScriptedExecutor::with(
+                Role::Implementer,
+                vec![StageScript::Says("one".into()), second],
+            )
+            .and(
+                Role::Reviewer,
+                vec![
+                    StageScript::Says("Fix the race.\nVERDICT: request_changes".into()),
+                    StageScript::Says("VERDICT: approve".into()),
+                ],
+            )
+        };
+        let mut setup = config(Pipeline::default(), &[Role::Implementer, Role::Reviewer]);
+        setup.profiles.get_mut(&Role::Implementer).unwrap().runner = RunnerKind::ClaudeCode;
+
+        let executor = script(StageScript::Says("two".into()));
+        run(
+            setup.clone(),
+            &board,
+            &workspace,
+            &executor,
+            CancelToken::new(),
+        )
+        .await;
+        let args = executor.args_for(Role::Implementer);
+        assert_eq!(args[0][0], "--session-id");
+        assert_eq!(args[1], vec!["--resume".to_string(), args[0][1].clone()]);
+        let prompts = executor.prompts_for(Role::Implementer);
+        assert!(prompts[1].contains("Fix the race.") && !prompts[1].contains("## The task"));
+
+        // A session that has gone is replaced by a fresh one, told everything.
+        let executor = script(StageScript::LosesSession);
+        let (outcome, _) = run(setup, &board, &workspace, &executor, CancelToken::new()).await;
+        assert_eq!(outcome.result, RunResult::Completed);
+        let args = executor.args_for(Role::Implementer);
+        assert_eq!(args[2][0], "--session-id");
+        assert_ne!(args[2][1], args[0][1]);
+        let prompts = executor.prompts_for(Role::Implementer);
+        assert!(prompts[2].contains("Fix the race.") && prompts[2].contains("## The task"));
+    }
+
+    #[test]
+    fn a_resumed_session_is_charged_only_for_its_own_round() {
+        let stats = |cost: f64, output: u64| {
+            let usage = TokenUsage {
+                output_tokens: output,
+                ..TokenUsage::default()
+            };
+            StageStats {
+                stage: RunStage::Implementing,
+                role: None,
+                agent: None,
+                duration_ms: 0,
+                usage,
+                cost_usd: Some(cost),
+                models: vec![ModelTokenUsage {
+                    model: "m".into(),
+                    usage,
+                    cost_usd: Some(cost),
+                }],
+            }
+        };
+        let mut session = Session {
+            id: "s".into(),
+            spent: None,
+        };
+        let mut rounds = [stats(1.0, 100), stats(1.5, 130), stats(3.5, 200)];
+        for round in &mut rounds {
+            session.settle(round);
+        }
+        let costs: Vec<_> = rounds.iter().map(|r| r.cost_usd.unwrap()).collect();
+        assert_eq!(costs, vec![1.0, 0.5, 2.0]);
+        let tokens: Vec<_> = rounds
+            .iter()
+            .map(|r| r.models[0].usage.output_tokens)
+            .collect();
+        assert_eq!(tokens, vec![100, 30, 70]);
     }
 
     #[test]

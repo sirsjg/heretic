@@ -324,6 +324,20 @@ function RunHeader({
           {run.result.reason}
         </p>
       )}
+
+      {run.result?.kind === "completed" && !!run.before_merge?.length && (
+        <div
+          className="mt-2 rounded-lg px-3 py-2 text-[12px] leading-snug"
+          style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+        >
+          <p className="font-medium">Before merging</p>
+          <ul className="mt-1 list-disc pl-4">
+            {run.before_merge.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ul>
+        </div>
+      )}
     </header>
   );
 }

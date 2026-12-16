@@ -316,6 +316,7 @@ mod tests {
             managed_clone: false,
             pr_url: None,
             review_notes: None,
+            before_merge: Vec::new(),
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,
