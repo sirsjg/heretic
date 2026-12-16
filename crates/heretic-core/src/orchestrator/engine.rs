@@ -696,8 +696,23 @@ impl Engine {
             run.review_notes = outcome.review_notes;
         })
         .await;
+        let open_pr = outcome.result.succeeded()
+            && landing == Landing::OnBranch
+            && workspace.integration == Integration::PullRequest;
         self.conclude(&run_id, outcome.result, outcome.revisions, outcome.changes)
             .await;
+
+        if open_pr {
+            // Failing leaves the work on its branch, with the button to retry.
+            if let Err(error) = self.open_pull_request(&run_id).await {
+                let message = format!("Could not open a pull request for {task_title}: {error}");
+                self.prepare_note(&run_id, message.clone()).await;
+                self.emit(EngineEvent::Notice {
+                    level: "error".into(),
+                    message,
+                });
+            }
+        }
     }
 
     async fn prepare_workspace(
@@ -781,12 +796,7 @@ impl Engine {
                     base_branch,
                     diff_base: fork_point,
                     branch: Some(branch),
-                    // Merging into a clone nobody looks at would only hide it.
-                    integration: if managed {
-                        Integration::Leave
-                    } else {
-                        binding.integration
-                    },
+                    integration: binding.effective_integration(),
                 })
             }
         }

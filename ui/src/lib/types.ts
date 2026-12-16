@@ -134,7 +134,7 @@ export interface ModelProfile {
 }
 
 export type Isolation = "worktree" | "in_place";
-export type IntegrationMode = "leave" | "merge";
+export type IntegrationMode = "leave" | "merge" | "pull_request";
 
 export interface Pipeline {
   plan: boolean;

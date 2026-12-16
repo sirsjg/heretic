@@ -214,6 +214,8 @@ pub enum Integration {
     Leave,
     /// Merge the branch back into the base branch, then remove the worktree.
     Merge,
+    /// Push the branch and open a pull request for it. GitHub projects only.
+    PullRequest,
 }
 
 /// The stage sequence a task run goes through.
@@ -325,6 +327,20 @@ impl ProjectBinding {
         match self.folder() {
             Some(_) => self.isolation,
             None => Isolation::Worktree,
+        }
+    }
+
+    /// What becomes of approved work, given where it was done. Merging into
+    /// Heretic's own clone would only hide it, and work done in place is on no
+    /// branch to land.
+    pub fn effective_integration(&self) -> Integration {
+        match (self.effective_isolation(), self.integration) {
+            (Isolation::InPlace, _) => Integration::Leave,
+            (_, Integration::Merge) if self.folder().is_none() => Integration::Leave,
+            (_, Integration::PullRequest) if self.source != SourceKind::GitHub => {
+                Integration::Leave
+            }
+            (_, integration) => integration,
         }
     }
 
@@ -599,6 +615,24 @@ mod tests {
             .unwrap()
             .github
             .is_empty());
+    }
+
+    #[test]
+    fn approved_work_only_lands_where_it_can() {
+        let mut binding = ProjectBinding::github("acme/thing");
+        binding.integration = serde_json::from_str("\"pull_request\"").unwrap();
+        assert_eq!(binding.effective_integration(), Integration::PullRequest);
+        binding.integration = Integration::Merge;
+        assert_eq!(binding.effective_integration(), Integration::Leave);
+        binding.repo_path = Some("/tmp/thing".into());
+        assert_eq!(binding.effective_integration(), Integration::Merge);
+
+        binding.integration = Integration::PullRequest;
+        binding.isolation = Isolation::InPlace;
+        assert_eq!(binding.effective_integration(), Integration::Leave);
+        let mut flux = ProjectBinding::new("proj1", "/tmp/repo");
+        flux.integration = Integration::PullRequest;
+        assert_eq!(flux.effective_integration(), Integration::Leave);
     }
 
     #[test]

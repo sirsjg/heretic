@@ -220,7 +220,11 @@ export function SettingsView() {
 
                 <Field
                   label="When a run is approved"
-                  hint="Merging requires a clean main checkout; Heretic refuses rather than risk your work."
+                  hint={
+                    binding.integration === "pull_request"
+                      ? "The branch is pushed and a pull request opened. Nothing is merged."
+                      : "Merging requires a clean main checkout; Heretic refuses rather than risk your work."
+                  }
                 >
                   <Select
                     value={binding.integration}
@@ -233,7 +237,13 @@ export function SettingsView() {
                     }
                     options={[
                       { value: "leave", label: "Leave the branch for me to review" },
-                      { value: "merge", label: "Merge it into the base branch" },
+                      ...(binding.source === "github"
+                        ? [{ value: "pull_request", label: "Open a pull request" }]
+                        : []),
+                      // Nobody looks in Heretic's own clone, so nothing merges there.
+                      ...(binding.repo_path
+                        ? [{ value: "merge", label: "Merge it into the base branch" }]
+                        : []),
                     ]}
                   />
                 </Field>

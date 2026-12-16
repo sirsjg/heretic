@@ -120,8 +120,11 @@ happens next depends on the project's **When a run is approved** setting:
   branch in and removes the worktree; discarding deletes both.
 - **Merge it into the base branch** — the same merge happens automatically as
   the last stage of the run.
+- **Open a pull request** (GitHub projects) — the branch is pushed and a pull
+  request opened as soon as the reviewer approves. Nothing is merged. A run that
+  stops short is never pushed by itself.
 
-Either way the merge is refused while your main checkout has uncommitted
+A merge is refused while your main checkout has uncommitted
 changes, so a run can never overwrite work in progress.
 
 Finished tasks are clickable on the board and open their run, so reviewing what
@@ -321,7 +324,8 @@ Choose a folder to use a clone of yours instead: the latest code is fetched into
 it, but your branch and uncommitted work are left alone.
 
 **Open PR** on a finished run pushes its branch and opens a pull request that
-mentions the issue. Nothing is pushed until you press it. It is refused when the
+mentions the issue. Nothing is pushed until
+you press it, unless the project is set to open one when a run is approved. It is refused when the
 work was built on commits you have not pushed, which it would otherwise publish.
 
 Heretic never relabels or closes an issue; status and blockers are kept on this
