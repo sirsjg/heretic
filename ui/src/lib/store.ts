@@ -12,7 +12,7 @@ import type {
   Settings,
   SourceKind,
 } from "./types";
-import { isActive } from "./types";
+import { defaultGitHubBinding, isActive } from "./types";
 
 export type Screen = "board" | "run" | "models" | "settings";
 
@@ -56,6 +56,13 @@ interface State {
   discardRunWork: (runId: string) => Promise<void>;
   saveSettings: (settings: Settings) => Promise<void>;
   saveBinding: (binding: ProjectBinding) => Promise<void>;
+  /** Pick a folder for a project; nothing changes unless it suits it. */
+  chooseFolder: (projectId: string) => Promise<void>;
+  addProject: (fullName: string) => Promise<boolean>;
+  removeProject: (projectId: string) => Promise<void>;
+  openPullRequest: (runId: string) => Promise<void>;
+  /** Run a stopped run's task again, from the work it left. */
+  continueRun: (run: RunRecord) => Promise<void>;
   testConnection: () => Promise<void>;
   /** Re-read everything after the connection changes (sign-in, new key, new URL). */
   reconnect: () => Promise<void>;
@@ -76,20 +83,37 @@ let unsubscribeFlux: (() => void) | null = null;
 /// burst of events. Collapse a burst into a single re-fetch.
 let fluxSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
+/// GitHub pushes nothing to a desktop app, so a watched organisation is polled.
+const GITHUB_POLL_MS = 60_000;
+let githubPoll: ReturnType<typeof setInterval> | null = null;
+
 /** Which tracker a project was listed from, for routing commands back to it. */
 function projectSource(state: State, projectId: string | null): SourceKind | undefined {
   if (!projectId) return undefined;
   return state.projects.find((project) => project.id === projectId)?.source;
 }
 
+/// Kept so a selector returns the same object each time; a fresh one on every
+/// call would have React re-render forever.
+const defaultBindings = new Map<string, ProjectBinding>();
+
+/** How a project is worked, or null if it cannot be until a folder is set. */
+export function bindingFor(state: State, projectId: string): ProjectBinding | null {
+  const saved = state.settings?.bindings.find((b) => b.project_id === projectId);
+  if (saved) return saved;
+  // A GitHub project can be cloned, so it is workable as it stands.
+  if (!state.settings || projectSource(state, projectId) !== "github") return null;
+  let binding = defaultBindings.get(projectId);
+  if (!binding) {
+    binding = defaultGitHubBinding(projectId);
+    defaultBindings.set(projectId, binding);
+  }
+  return binding;
+}
+
 /** The binding for the selected project, if it has one. */
 export function currentBinding(state: State): ProjectBinding | null {
-  if (!state.settings || !state.selectedProjectId) return null;
-  return (
-    state.settings.bindings.find(
-      (b) => b.project_id === state.selectedProjectId,
-    ) ?? null
-  );
+  return state.selectedProjectId ? bindingFor(state, state.selectedProjectId) : null;
 }
 
 export const useStore = create<State>((set, get) => ({
@@ -156,6 +180,13 @@ export const useStore = create<State>((set, get) => ({
         void get().syncFromFlux();
       }, 400);
     });
+
+    if (githubPoll) clearInterval(githubPoll);
+    githubPoll = setInterval(() => {
+      if (get().settings?.github?.length && !get().syncing) {
+        void get().syncFromFlux();
+      }
+    }, GITHUB_POLL_MS);
   },
 
   async selectProject(projectId) {
@@ -231,10 +262,11 @@ export const useStore = create<State>((set, get) => ({
     const source = get().board?.project.source;
     try {
       await api.setEpicAuto(epicId, auto, source);
-      // A Linear epic's flag lives in Heretic's settings, which the backend
+      // A Linear or GitHub epic's flag lives in Heretic's settings, which the backend
       // just rewrote — re-read them, or the next full settings save would
       // push a stale copy and silently undo the toggle.
-      if (source === "linear") set({ settings: await api.getSettings() });
+      if (source === "linear" || source === "github")
+        set({ settings: await api.getSettings() });
       await get().refreshBoard();
     } catch (error) {
       get().notify("error", describe(error));
@@ -331,6 +363,64 @@ export const useStore = create<State>((set, get) => ({
       await api.saveBinding(binding);
       set({ settings: await api.getSettings() });
       await get().refreshBoard();
+    } catch (error) {
+      get().notify("error", describe(error));
+    }
+  },
+
+  async chooseFolder(projectId) {
+    const picked = await api.chooseFolder();
+    if (!picked) return;
+    try {
+      const repo_path = await api.checkFolder(projectId, picked);
+      const binding = bindingFor(get(), projectId) ?? {
+        ...defaultGitHubBinding(projectId),
+        source: projectSource(get(), projectId) ?? "flux",
+      };
+      await get().saveBinding({ ...binding, repo_path });
+    } catch (error) {
+      get().notify("error", describe(error));
+    }
+  },
+
+  async addProject(fullName) {
+    try {
+      const id = await api.addGitHubProject(fullName);
+      set({ settings: await api.getSettings(), projects: await api.listProjects() });
+      await get().selectProject(id);
+      return true;
+    } catch (error) {
+      get().notify("error", describe(error));
+      return false;
+    }
+  },
+
+  async removeProject(projectId) {
+    try {
+      await api.removeGitHubProject(projectId);
+      set({ settings: await api.getSettings() });
+      await get().syncFromFlux();
+      get().notify("info", `Removed ${projectId}. Add it again whenever you like.`);
+    } catch (error) {
+      get().notify("error", describe(error));
+    }
+  },
+
+  async openPullRequest(runId) {
+    try {
+      const url = await api.openPullRequest(runId);
+      set({ runs: await api.listRuns() });
+      get().notify("info", "Pull request opened.");
+      await api.openUrl(url);
+    } catch (error) {
+      get().notify("error", describe(error));
+    }
+  },
+
+  async continueRun(run) {
+    try {
+      const runId = await api.startTask(run.project_id, run.task_id);
+      set({ runs: await api.listRuns(), selectedRunId: runId, screen: "run" });
     } catch (error) {
       get().notify("error", describe(error));
     }

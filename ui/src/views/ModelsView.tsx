@@ -240,7 +240,7 @@ function rolesUsing(settings: Settings, profileId: string): Role[] {
 function reasoningHint(profile: ModelProfile): string {
   switch (profile.runner.kind) {
     case "claude_code":
-      return "Sets the thinking-token budget (MAX_THINKING_TOKENS). Default lets Claude decide.";
+      return "Passed as --effort. Default uses your own Claude Code setting.";
     case "codex":
     case "codex_oss":
       return "Passed as model_reasoning_effort. Models that do not reason ignore it.";
@@ -379,7 +379,7 @@ function ProfileEditor({
               <Input
                 value={profile.model ?? ""}
                 placeholder={
-                  kind === "codex" ? "gpt-5.6-sol" : "claude-opus-5"
+                  kind === "codex" ? "gpt-6.3-astra" : "claude-opus-5-5"
                 }
                 onChange={(e) =>
                   onChange({ ...profile, model: e.target.value || null })

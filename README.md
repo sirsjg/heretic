@@ -60,7 +60,8 @@ are starting today, start with Heretic.
   changes sends the work back to the implementer with its notes attached.
 - **Keeps agents out of each other's way.** Each task gets its own
   `git worktree` on its own branch, so several can run at once without
-  colliding.
+  colliding. The base branch's remote is fetched first, so work starts from the
+  latest code without moving your own checkout.
 - **Shows you the work, not just the transcript.** Beside the run's feed sits
   the diff it produced — every file with its own patch, and the commits it put
   on its branch — read straight from git, so you can decide whether to merge
@@ -74,7 +75,7 @@ are starting today, start with Heretic.
   *Waiting for you*, until you answer, and the stage then reruns with your
   answer in hand.
 - **Puts the thinking where you want it.** Each model profile can set a
-  reasoning effort — a thinking budget for Claude Code, `model_reasoning_effort`
+  reasoning effort — `--effort` for Claude Code, `model_reasoning_effort`
   for Codex, `reasoningEffort` for OpenCode hosts — so the reviewer can think
   hard while the implementation grind stays fast.
 
@@ -119,8 +120,11 @@ happens next depends on the project's **When a run is approved** setting:
   branch in and removes the worktree; discarding deletes both.
 - **Merge it into the base branch** — the same merge happens automatically as
   the last stage of the run.
+- **Open a pull request** (GitHub projects) — the branch is pushed and a pull
+  request opened as soon as the reviewer approves. Nothing is merged. A run that
+  stops short is never pushed by itself.
 
-Either way the merge is refused while your main checkout has uncommitted
+A merge is refused while your main checkout has uncommitted
 changes, so a run can never overwrite work in progress.
 
 Finished tasks are clickable on the board and open their run, so reviewing what
@@ -132,15 +136,33 @@ stopped, or never satisfies review, the task goes back to **Todo** with a
 blocker recorded on the Flux board — which explains what happened and stops the
 auto loop from retrying the same task forever.
 
+A run that stops short keeps its work on its branch. **Continue** runs the task
+again from there, with the reviewer's outstanding notes and the project's
+current settings; **Run** on the board does the same. Discard the work first to
+start over. Changing **Send back at most** affects runs started afterwards.
+
+Work goes back only for what the implementer can fix in the repository. A step
+that needs a person, such as an audit against a live system, is listed under
+**Before merging** on the run and in its pull request instead. A project set to
+merge by itself stops and leaves such work on its branch.
+
+With Yolo mode on, Claude Code keeps its conversation from one round of review to
+the next. When any agent finishes or is stopped, Heretic also stops processes it
+left running; containers it started are not covered.
+
 An unreadable review verdict is never treated as approval.
 
 <br>
 
 ## Requirements
 
-- **[Flux](https://github.com/sirsjg/flux)** running and reachable
-  (default `http://localhost:3000`). Flux servers are locked by default, so you
-  will normally need an API key.
+- **Somewhere to read tasks from**, any one of:
+  - [Flux](https://github.com/sirsjg/flux), running and reachable (default
+    `http://localhost:3000`). Flux servers are locked by default, so you will
+    normally need an API key.
+  - [GitHub issues](#working-from-github-issues-experimental), through the
+    [GitHub CLI](https://cli.github.com) or a token
+  - [Linear](#working-from-linear-experimental), through an API key
 - **At least one agent CLI** on your `PATH`:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) — `claude`
   - [Codex](https://github.com/openai/codex) — `codex`, including `--oss` mode
@@ -148,7 +170,8 @@ An unreadable review verdict is never treated as approval.
   - [OpenCode](https://opencode.ai) — `opencode`, against its own providers or
     a model server of your own
   - or any other agent CLI, described as a custom command
-- **git**, and a repository for each project you want worked.
+- **git**, and a local repository for each project you want worked. GitHub
+  projects do not need one; Heretic clones them itself.
 
 <br>
 
@@ -291,6 +314,33 @@ Two things Linear has no field for are handled Heretic's way:
 
 Status changes and run summaries are written back as the API key's user, with
 the agent named in the comment body.
+
+### Working from GitHub issues (experimental)
+
+Settings → **GitHub** → **Add organisation or account**. Connect as many
+organisations and users as you like, and choose which GitHub account to use for
+each. Accounts come from the GitHub CLI (`gh auth login` adds another); paste a
+token instead if you do not use it.
+
+**Add project** in the sidebar lists the repositories those accounts can see. A
+repository with open issues assigned to you appears on its own. Either way the
+board shows the issues assigned to you, re-read every minute. Issues labelled
+`on hold` or `blocked` are shown but never picked up by Auto.
+
+**No folder is needed.** Heretic clones the repository the first time you run
+something, keeps that clone with its own data, and gives every task a worktree.
+Choose a folder to use a clone of yours instead: the latest code is fetched into
+it, but your branch and uncommitted work are left alone.
+
+**Open PR** on a finished run pushes its branch and opens a pull request that
+mentions the issue. Nothing is pushed until
+you press it, unless the project is set to open one when a run is approved. It is refused when the
+work was built on commits you have not pushed, which it would otherwise publish.
+
+Heretic never relabels or closes an issue; status and blockers are kept on this
+machine. Switch **Comment on issues** on to have each run's outcome posted to
+its issue. It is off by default, because everyone watching the repository is
+notified.
 
 ### Finding what you can run
 
@@ -529,6 +579,7 @@ crates/heretic-core/   the engine — no UI framework anywhere in it
   source/              the tracker seam: what any board must provide
   flux/                REST client and the SSE watcher
   linear/              GraphQL client, mapping teams/projects/issues in
+  github/              REST client for assigned issues
   selection.rs         what may run unattended, and why something may not
   runner/              per-backend argv, process supervision, output parsing
   worktree.rs          git worktrees, diffs, commits, merges

@@ -2,7 +2,6 @@ import { useMemo, useState } from "react";
 import { useStore, currentBinding } from "../lib/store";
 import type { Epic, Priority, RunRecord, TaskView } from "../lib/types";
 import { PRIORITY_LABELS, isActive } from "../lib/types";
-import { api } from "../lib/bridge";
 import { count } from "../lib/format";
 import { Badge, Button, Dot, EmptyState, Panel, Spinner, Toggle, cx } from "../components/ui";
 import {
@@ -31,6 +30,8 @@ export function BoardView() {
     startTask,
     runReady,
     saveBinding,
+    chooseFolder,
+    removeProject,
     runs,
   } = useStore();
   const binding = useStore(currentBinding);
@@ -84,25 +85,6 @@ export function BoardView() {
     (r) => r.project_id === board.project.id && isActive(r),
   ).length;
 
-  async function chooseFolder() {
-    const path = await api.chooseFolder();
-    if (!path || !board) return;
-    await saveBinding({
-      project_id: board.project.id,
-      source: board.project.source ?? "flux",
-      repo_path: path,
-      base_branch: null,
-      isolation: "worktree",
-      integration: "leave",
-      pipeline: { plan: false, review: true, document: false, max_revisions: 2, yolo: true },
-      roles: {},
-      auto_run: false,
-      max_parallel: 2,
-      ...(binding ?? {}),
-      ...(binding ? { repo_path: path } : {}),
-    });
-  }
-
   return (
     <div className="flex h-full flex-col">
       <header
@@ -125,10 +107,20 @@ export function BoardView() {
           variant="ghost"
           icon={<IconRefresh className="size-3.5" />}
           onClick={() => void refreshBoard()}
-          title="Refresh from Flux"
+          title="Refresh this board"
         >
           Refresh
         </Button>
+        {board.project.source === "github" && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void removeProject(board.project.id)}
+            title="Take this project out of the sidebar. Nothing is deleted."
+          >
+            Remove
+          </Button>
+        )}
         <Button
           size="sm"
           variant="primary"
@@ -150,7 +142,12 @@ export function BoardView() {
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
         <RepoStrip
           binding={binding}
-          onChoose={() => void chooseFolder()}
+          onChoose={() => void chooseFolder(board.project.id)}
+          onClear={
+            board.project.source === "github" && binding?.repo_path
+              ? () => void saveBinding({ ...binding, repo_path: null })
+              : undefined
+          }
           onToggleAuto={(auto) =>
             binding && void saveBinding({ ...binding, auto_run: auto })
           }
@@ -203,10 +200,13 @@ export function BoardView() {
 function RepoStrip({
   binding,
   onChoose,
+  onClear,
   onToggleAuto,
 }: {
   binding: ReturnType<typeof currentBinding>;
   onChoose: () => void;
+  /** Go back to Heretic's own clone; absent when that is not possible. */
+  onClear?: () => void;
   onToggleAuto: (auto: boolean) => void;
 }) {
   if (!binding) {
@@ -237,19 +237,38 @@ function RepoStrip({
       <button
         onClick={onChoose}
         className="flex min-w-0 items-center gap-2 text-left"
-        title="Change folder"
+        title={
+          binding.repo_path
+            ? "Change folder"
+            : "Heretic clones this repository on the first run. Click to use a folder of your own instead."
+        }
       >
         <IconFolder className="size-4 shrink-0 text-[var(--text-faint)]" />
-        <span className="truncate font-mono text-[11.5px]">{binding.repo_path}</span>
+        {binding.repo_path ? (
+          <span className="truncate font-mono text-[11.5px]">{binding.repo_path}</span>
+        ) : (
+          <span className="text-[11.5px] text-[var(--text-muted)]">
+            Managed by Heretic · use my own folder
+          </span>
+        )}
       </button>
+      {onClear && (
+        <button
+          onClick={onClear}
+          className="text-[11.5px] text-[var(--text-faint)] hover:text-[var(--text)]"
+          title="Stop using this folder and let Heretic keep its own clone"
+        >
+          Clear
+        </button>
+      )}
 
       <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
         <IconBranch className="size-3.5" />
-        {binding.base_branch ?? "current branch"}
+        {binding.base_branch ?? (binding.repo_path ? "current branch" : "default branch")}
       </div>
 
       <Badge tone="neutral" title="Where agents run">
-        {binding.isolation === "worktree" ? "Worktree per task" : "In place"}
+        {binding.isolation === "worktree" || !binding.repo_path ? "Worktree per task" : "In place"}
       </Badge>
 
       <Badge tone="neutral">
@@ -474,6 +493,8 @@ function TaskList({
                         ? "Not merged"
                         : run.landing === "merged"
                           ? "Merged"
+                          : run.landing === "pull_request"
+                            ? "PR open"
                           : "View run"}
                   </Badge>
                 )}

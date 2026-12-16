@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 import { useStore, currentBinding } from "../lib/store";
-import type { ConnectionState, Settings } from "../lib/types";
-import { emptyLinearConfig } from "../lib/types";
+import type {
+  ConnectionState,
+  GitHubConfig,
+  GitHubStatus,
+  Settings,
+} from "../lib/types";
+import { emptyGitHubConfig, emptyLinearConfig } from "../lib/types";
 import { api } from "../lib/bridge";
 import {
   Badge,
@@ -21,6 +26,7 @@ export function SettingsView() {
     settings,
     saveSettings,
     saveBinding,
+    chooseFolder,
     connection,
     board,
     notify,
@@ -133,24 +139,47 @@ export function SettingsView() {
             reloadProjects={reconnect}
           />
 
+          <GitHubPanel
+            draft={draft}
+            saved={settings}
+            setDraft={setDraft}
+            saveSettings={saveSettings}
+            reloadProjects={reconnect}
+          />
+
           {binding && board ? (
             <Panel
               title={`How ${board.project.name} is worked`}
               description="These settings apply to every run in this project."
             >
               <div className="grid gap-3 px-4 py-4 sm:grid-cols-2">
-                <Field label="Repository folder">
+                <Field
+                  label="Repository folder"
+                  hint={
+                    binding.source === "github"
+                      ? "Optional. Without one, Heretic keeps its own clone."
+                      : undefined
+                  }
+                >
                   <div className="flex gap-2">
-                    <Input value={binding.repo_path} readOnly />
+                    <Input
+                      value={binding.repo_path ?? ""}
+                      placeholder="Managed by Heretic"
+                      readOnly
+                    />
                     <Button
                       icon={<IconFolder className="size-3.5" />}
-                      onClick={async () => {
-                        const path = await api.chooseFolder();
-                        if (path) void saveBinding({ ...binding, repo_path: path });
-                      }}
+                      onClick={() => void chooseFolder(binding.project_id)}
                     >
-                      Change
+                      {binding.repo_path ? "Change" : "Choose"}
                     </Button>
+                    {binding.source === "github" && binding.repo_path && (
+                      <Button
+                        onClick={() => void saveBinding({ ...binding, repo_path: null })}
+                      >
+                        Clear
+                      </Button>
+                    )}
                   </div>
                 </Field>
 
@@ -191,7 +220,11 @@ export function SettingsView() {
 
                 <Field
                   label="When a run is approved"
-                  hint="Merging requires a clean main checkout; Heretic refuses rather than risk your work."
+                  hint={
+                    binding.integration === "pull_request"
+                      ? "The branch is pushed and a pull request opened. Nothing is merged."
+                      : "Merging requires a clean main checkout; Heretic refuses rather than risk your work."
+                  }
                 >
                   <Select
                     value={binding.integration}
@@ -204,7 +237,13 @@ export function SettingsView() {
                     }
                     options={[
                       { value: "leave", label: "Leave the branch for me to review" },
-                      { value: "merge", label: "Merge it into the base branch" },
+                      ...(binding.source === "github"
+                        ? [{ value: "pull_request", label: "Open a pull request" }]
+                        : []),
+                      // Nobody looks in Heretic's own clone, so nothing merges there.
+                      ...(binding.repo_path
+                        ? [{ value: "merge", label: "Merge it into the base branch" }]
+                        : []),
                     ]}
                   />
                 </Field>
@@ -421,6 +460,202 @@ function LinearPanel({
       </div>
     </Panel>
   );
+}
+
+/**
+ * The GitHub connections: one per organisation or user, each worked as the
+ * account chosen for it. Progress stays on this machine; the only things ever
+ * written back are run outcomes and pull requests.
+ */
+function GitHubPanel({
+  draft,
+  saved,
+  setDraft,
+  saveSettings,
+  reloadProjects,
+}: Parameters<typeof LinearPanel>[0]) {
+  const [statuses, setStatuses] = useState<GitHubStatus[]>([]);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [accounts, setAccounts] = useState<string[]>([]);
+
+  useEffect(() => {
+    api.githubAccounts().then(setAccounts, () => setAccounts([]));
+  }, []);
+
+  const connections = draft.github ?? [];
+  const dirty = JSON.stringify(connections) !== JSON.stringify(saved?.github ?? []);
+  const logins = connections.map((c) => loginOf(c.owner));
+  const incomplete = logins.some((login) => !login);
+  const repeated = logins.find((login, i) => login && logins.indexOf(login) !== i);
+
+  function change(index: number, patch: Partial<GitHubConfig>) {
+    setDraft({
+      ...draft,
+      github: connections.map((c, i) => (i === index ? { ...c, ...patch } : c)),
+    });
+  }
+
+  async function test() {
+    setTesting(true);
+    setProblem(null);
+    try {
+      setStatuses(await api.testGitHubConnections());
+    } catch (error) {
+      setProblem(String(error));
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <Panel
+      title="GitHub"
+      description="Optional. Connect any number of organisations or users, each with the account to use for it."
+    >
+      <div className="flex flex-col gap-3 px-4 py-4">
+        {connections.map((connection, index) => {
+          const login = loginOf(connection.owner);
+          const status = statuses.find((s) => s.owner.toLowerCase() === login);
+          const known = accounts.map((name) => ({ value: name, label: name }));
+          // An account that has since been logged out must still show as chosen.
+          if (connection.account && !accounts.includes(connection.account)) {
+            known.push({
+              value: connection.account,
+              label: `${connection.account} (not logged in)`,
+            });
+          }
+          return (
+            <div
+              key={index}
+              className="grid gap-3 rounded-lg border px-3 py-3 sm:grid-cols-2"
+            >
+              <Field label="Organisation or user" hint="Its name or URL.">
+                <Input
+                  value={connection.owner}
+                  placeholder="https://github.com/your-org"
+                  onChange={(e) => change(index, { owner: e.target.value })}
+                />
+              </Field>
+
+              <Field
+                label="GitHub account"
+                hint="From the GitHub CLI. Run gh auth login to add another."
+              >
+                <Select
+                  value={connection.account ?? ""}
+                  onChange={(account) => change(index, { account: account || null })}
+                  disabled={Boolean(connection.token)}
+                  options={[{ value: "", label: "Whichever is active" }, ...known]}
+                />
+              </Field>
+
+              <Field label="Token" hint="Only if you would rather not use the GitHub CLI.">
+                <Input
+                  type="password"
+                  value={connection.token ?? ""}
+                  placeholder="Using the account above"
+                  onChange={(e) => change(index, { token: e.target.value || null })}
+                />
+              </Field>
+
+              <Field
+                label="Ignored repositories"
+                hint="Comma-separated. Never shown, even with issues assigned to you."
+              >
+                <Input
+                  value={connection.ignored_repos.join(",")}
+                  placeholder="issue-tracker"
+                  onChange={(e) =>
+                    change(index, {
+                      ignored_repos: e.target.value ? e.target.value.split(",") : [],
+                    })
+                  }
+                />
+              </Field>
+
+              <div className="sm:col-span-2">
+                <StageToggle
+                  label="Comment on issues"
+                  description="Post how each run ended on the GitHub issue, under this account. Everyone watching the repository is notified."
+                  checked={connection.post_comments}
+                  onChange={(post_comments) => change(index, { post_comments })}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 sm:col-span-2">
+                <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                  {status && (
+                    <>
+                      <Dot tone={status.error ? "danger" : "success"} />
+                      {status.error ?? `Connected · ${status.issues ?? 0} assigned to you`}
+                    </>
+                  )}
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      github: connections.filter((_, i) => i !== index),
+                    })
+                  }
+                >
+                  Disconnect
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() =>
+              setDraft({
+                ...draft,
+                github: [...connections, emptyGitHubConfig(accounts[0] ?? null)],
+              })
+            }
+          >
+            Add organisation or account
+          </Button>
+          <Button
+            variant="primary"
+            disabled={!dirty || incomplete || Boolean(repeated)}
+            onClick={async () => {
+              await saveSettings(draft);
+              await test();
+              await reloadProjects();
+            }}
+          >
+            Save
+          </Button>
+          <Button
+            disabled={dirty || connections.length === 0 || testing}
+            onClick={() => void test()}
+          >
+            Test connections
+          </Button>
+          {(repeated || problem) && (
+            <span className="text-[11.5px]" style={{ color: "var(--danger)" }}>
+              {repeated ? `${repeated} is listed twice.` : problem}
+            </span>
+          )}
+        </div>
+
+        <p className="text-[11.5px] leading-snug text-[var(--text-muted)]">
+          Add repositories from the sidebar. Any with open issues assigned to you
+          appear on their own. Heretic never relabels or closes an issue.
+        </p>
+      </div>
+    </Panel>
+  );
+}
+
+/** The bare login, whether a login or a URL was typed; matches the backend. */
+function loginOf(owner: string): string {
+  return (owner.trim().replace(/\/+$/, "").split("/").pop() ?? "").toLowerCase();
 }
 
 function StageToggle({

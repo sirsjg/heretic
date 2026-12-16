@@ -53,6 +53,11 @@ pub fn worktree_root(project_id: &str) -> PathBuf {
     data_dir().join("worktrees").join(project_id)
 }
 
+/// Where Heretic keeps its own clone of a project that has no folder.
+pub fn clone_dir(project_id: &str) -> PathBuf {
+    data_dir().join("clones").join(project_id)
+}
+
 /// Run journals, one JSONL file per run.
 pub fn runs_dir() -> PathBuf {
     data_dir().join("runs")

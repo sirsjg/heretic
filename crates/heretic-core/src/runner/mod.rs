@@ -2,6 +2,8 @@
 //! what it prints.
 
 pub mod command;
+#[cfg(unix)]
+mod leftovers;
 pub mod process;
 pub mod stream;
 

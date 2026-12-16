@@ -18,6 +18,9 @@ pub enum SourceKind {
     #[default]
     Flux,
     Linear,
+    /// Spelled out because `rename_all` would make this `git_hub`.
+    #[serde(rename = "github")]
+    GitHub,
 }
 
 impl SourceKind {
@@ -25,6 +28,7 @@ impl SourceKind {
         match self {
             SourceKind::Flux => "Flux",
             SourceKind::Linear => "Linear",
+            SourceKind::GitHub => "GitHub",
         }
     }
 }

@@ -30,11 +30,12 @@ export const ROLE_BLURBS: Record<Role, string> = {
 };
 
 /** Which tracker a project (and everything under it) comes from. */
-export type SourceKind = "flux" | "linear";
+export type SourceKind = "flux" | "linear" | "github";
 
 export const SOURCE_LABELS: Record<SourceKind, string> = {
   flux: "Flux",
   linear: "Linear",
+  github: "GitHub",
 };
 
 export interface Project {
@@ -133,7 +134,7 @@ export interface ModelProfile {
 }
 
 export type Isolation = "worktree" | "in_place";
-export type IntegrationMode = "leave" | "merge";
+export type IntegrationMode = "leave" | "merge" | "pull_request";
 
 export interface Pipeline {
   plan: boolean;
@@ -151,7 +152,8 @@ export interface ProjectBinding {
   project_id: string;
   /** Which tracker the project lives on. Absent means Flux. */
   source?: SourceKind;
-  repo_path: string;
+  /** Null lets Heretic keep its own clone; GitHub projects only. */
+  repo_path: string | null;
   base_branch?: string | null;
   isolation: Isolation;
   integration: IntegrationMode;
@@ -188,10 +190,75 @@ export function emptyLinearConfig(): LinearConfig {
   };
 }
 
+/** One GitHub organisation or user, and the account to work it as. */
+export interface GitHubConfig {
+  /** The login, or its github.com URL. */
+  owner: string;
+  /** Which GitHub CLI account to use; null is whichever is active. */
+  account?: string | null;
+  /** Used instead of the GitHub CLI's login when set. */
+  token?: string | null;
+  /** Post how each run ended as a comment on its issue. */
+  post_comments: boolean;
+  base_url: string;
+  web_url: string;
+  /** Repositories (`owner/name`) shown whether or not they have issues. */
+  repos: string[];
+  /** Repositories to leave off the board, as `name` or `owner/name`. */
+  ignored_repos: string[];
+  /** Epic ids (repositories) whose tasks may run unattended. */
+  auto_epics: string[];
+}
+
+export function emptyGitHubConfig(account: string | null): GitHubConfig {
+  return {
+    owner: "",
+    account,
+    token: null,
+    post_comments: false,
+    base_url: "https://api.github.com",
+    web_url: "https://github.com",
+    repos: [],
+    ignored_repos: [],
+    auto_epics: [],
+  };
+}
+
+export interface GitHubStatus {
+  owner: string;
+  /** Open issues assigned to the account, when it could be asked. */
+  issues?: number | null;
+  error?: string | null;
+}
+
+export interface Repository {
+  full_name: string;
+  description?: string | null;
+  private: boolean;
+}
+
+/** How a GitHub project is worked until anything about it is changed. */
+export function defaultGitHubBinding(projectId: string): ProjectBinding {
+  return {
+    project_id: projectId,
+    source: "github",
+    repo_path: null,
+    base_branch: null,
+    isolation: "worktree",
+    integration: "leave",
+    pipeline: { plan: false, review: true, document: false, max_revisions: 2, yolo: true },
+    roles: {},
+    auto_run: false,
+    max_parallel: 2,
+  };
+}
+
 export interface Settings {
   flux: FluxConfig;
   /** The Linear connection, when one is configured. */
   linear?: LinearConfig | null;
+  /** GitHub organisations and accounts, one entry per owner. */
+  github?: GitHubConfig[];
   profiles: ModelProfile[];
   roles: Partial<Record<Role, string>>;
   bindings: ProjectBinding[];
@@ -351,7 +418,7 @@ export interface PendingQuestion {
 }
 
 /** Where a run's work ended up. */
-export type Landing = "nothing" | "on_branch" | "merged" | "discarded";
+export type Landing = "nothing" | "on_branch" | "merged" | "pull_request" | "continued" | "discarded";
 
 export type RunResult =
   | { kind: "completed" }
@@ -438,6 +505,11 @@ export interface RunRecord {
   question?: PendingQuestion | null;
   /** What has become of the work since the agents finished. */
   landing: Landing;
+  /** The work lives in Heretic's own clone, so there is nowhere to merge it. */
+  managed_clone?: boolean;
+  pr_url?: string | null;
+  /** What a person has to do before the approved work is merged. */
+  before_merge?: string[];
   changes: ChangeSummary;
   result?: RunResult | null;
   /** Tokens, time and spend per agent stage, in the order the stages ran. */

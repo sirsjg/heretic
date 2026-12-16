@@ -6,11 +6,12 @@
 
 use crate::detect::ModelHost;
 use crate::flux::FluxConfig;
+use crate::github::GitHubConfig;
 use crate::linear::LinearConfig;
 use crate::model::SourceKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The job an agent is doing in a run. Each role is bound to a model profile, so
 /// a cheap local model can implement while a stronger one reviews (or the reverse).
@@ -111,8 +112,8 @@ impl RunnerKind {
 
 /// How hard a model should think before acting.
 ///
-/// Backends spell this differently — a thinking-token budget for Claude Code, a
-/// named effort for Codex and OpenCode — so the profile stores the intent and
+/// Backends spell this differently — a flag for Claude Code, configuration for
+/// Codex and OpenCode — so the profile stores the intent and
 /// the command builder translates it. `None` leaves the backend's default
 /// untouched, which is the right choice for models that do not reason at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +214,8 @@ pub enum Integration {
     Leave,
     /// Merge the branch back into the base branch, then remove the worktree.
     Merge,
+    /// Push the branch and open a pull request for it. GitHub projects only.
+    PullRequest,
 }
 
 /// The stage sequence a task run goes through.
@@ -265,8 +268,10 @@ pub struct ProjectBinding {
     /// sources existed carry no field and stay Flux.
     #[serde(default)]
     pub source: SourceKind,
-    /// Absolute path to the git repository.
-    pub repo_path: PathBuf,
+    /// Absolute path to the git repository. `None` lets Heretic keep a clone of
+    /// its own, which only a GitHub project can do.
+    #[serde(default)]
+    pub repo_path: Option<PathBuf>,
     /// Branch new work forks from. `None` means the repository's current HEAD.
     #[serde(default)]
     pub base_branch: Option<String>,
@@ -296,7 +301,7 @@ impl ProjectBinding {
         Self {
             project_id: project_id.into(),
             source: SourceKind::default(),
-            repo_path: repo_path.into(),
+            repo_path: Some(repo_path.into()),
             base_branch: None,
             isolation: Isolation::default(),
             integration: Integration::default(),
@@ -307,9 +312,48 @@ impl ProjectBinding {
         }
     }
 
+    /// A GitHub project worked with default settings, in Heretic's own clone.
+    pub fn github(project_id: impl Into<String>) -> Self {
+        Self {
+            source: SourceKind::GitHub,
+            repo_path: None,
+            ..Self::new(project_id, "")
+        }
+    }
+
+    /// Heretic's own clone has no one working in it, so nothing to be in place
+    /// with.
+    pub fn effective_isolation(&self) -> Isolation {
+        match self.folder() {
+            Some(_) => self.isolation,
+            None => Isolation::Worktree,
+        }
+    }
+
+    /// What becomes of approved work, given where it was done. Merging into
+    /// Heretic's own clone would only hide it, and work done in place is on no
+    /// branch to land.
+    pub fn effective_integration(&self) -> Integration {
+        match (self.effective_isolation(), self.integration) {
+            (Isolation::InPlace, _) => Integration::Leave,
+            (_, Integration::Merge) if self.folder().is_none() => Integration::Leave,
+            (_, Integration::PullRequest) if self.source != SourceKind::GitHub => {
+                Integration::Leave
+            }
+            (_, integration) => integration,
+        }
+    }
+
+    /// The folder the user chose, if they chose one.
+    pub fn folder(&self) -> Option<&Path> {
+        self.repo_path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+    }
+
     /// Runs may only overlap when each has its own worktree.
     pub fn effective_parallelism(&self) -> u32 {
-        match self.isolation {
+        match self.effective_isolation() {
             Isolation::Worktree => self.max_parallel.max(1),
             Isolation::InPlace => 1,
         }
@@ -326,6 +370,9 @@ pub struct Settings {
     /// whole workspace, so a single entry is enough.
     #[serde(default)]
     pub linear: Option<LinearConfig>,
+    /// GitHub organisations and accounts, one entry per owner.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub github: Vec<GitHubConfig>,
     #[serde(default)]
     pub profiles: Vec<ModelProfile>,
     /// Default role -> profile id bindings, used when a project does not override.
@@ -339,6 +386,25 @@ pub struct Settings {
     pub hosts: Vec<ModelHost>,
 }
 
+/// GitHub was one connection before it was a list, and settings written then
+/// must keep loading.
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<GitHubConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        Many(Vec<GitHubConfig>),
+        One(Box<GitHubConfig>),
+    }
+    Ok(match Option::<Shape>::deserialize(deserializer)? {
+        Some(Shape::Many(many)) => many,
+        Some(Shape::One(one)) => vec![*one],
+        None => Vec::new(),
+    })
+}
+
 fn default_hosts() -> Vec<ModelHost> {
     vec![ModelHost::localhost()]
 }
@@ -348,6 +414,7 @@ impl Default for Settings {
         Self {
             flux: FluxConfig::default(),
             linear: None,
+            github: Vec::new(),
             profiles: Vec::new(),
             roles: BTreeMap::new(),
             bindings: Vec::new(),
@@ -394,6 +461,7 @@ impl Settings {
         Self {
             flux: FluxConfig::default(),
             linear: None,
+            github: Vec::new(),
             profiles: vec![claude, qwen],
             roles,
             bindings: Vec::new(),
@@ -404,6 +472,27 @@ impl Settings {
     /// Whether a Linear workspace is connected.
     pub fn linear_enabled(&self) -> bool {
         self.linear.as_ref().is_some_and(LinearConfig::enabled)
+    }
+
+    /// Whether any GitHub organisation or account is connected.
+    pub fn github_enabled(&self) -> bool {
+        self.github.iter().any(GitHubConfig::enabled)
+    }
+
+    /// The connection that owns a repository (`owner/name`).
+    pub fn github_for(&mut self, repo: &str) -> Option<&mut GitHubConfig> {
+        self.github.iter_mut().find(|c| c.enabled() && c.owns(repo))
+    }
+
+    /// How a project is worked: as saved, or the defaults for a GitHub
+    /// repository, which needs no setting up.
+    pub fn working_binding(&self, project_id: &str) -> Option<ProjectBinding> {
+        self.binding(project_id).cloned().or_else(|| {
+            self.github
+                .iter()
+                .any(|c| c.enabled() && c.owns(project_id))
+                .then(|| ProjectBinding::github(project_id))
+        })
     }
 
     /// Insert or replace a model host.
@@ -460,6 +549,16 @@ impl Settings {
             problems.push("No model profiles are configured.".into());
         }
 
+        let mut owners = std::collections::HashSet::new();
+        for connection in self.github.iter().filter(|c| c.enabled()) {
+            if !owners.insert(connection.login().to_lowercase()) {
+                problems.push(format!(
+                    "{} is connected to GitHub twice; only the first is used.",
+                    connection.login()
+                ));
+            }
+        }
+
         for (role, profile_id) in &self.roles {
             if self.profile(profile_id).is_none() {
                 problems.push(format!(
@@ -470,7 +569,8 @@ impl Settings {
         }
 
         for binding in &self.bindings {
-            if !binding.repo_path.is_absolute() {
+            let needs_folder = binding.source != SourceKind::GitHub;
+            if binding.folder().map_or(needs_folder, |p| !p.is_absolute()) {
                 problems.push(format!(
                     "Project {} needs an absolute repository path.",
                     binding.project_id
@@ -494,6 +594,66 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_settings_load_in_every_shape_they_have_had() {
+        let load = |github: &str| {
+            serde_json::from_str::<Settings>(&format!(r#"{{"github":{github}}}"#))
+                .unwrap()
+                .github
+        };
+        let single = load(r#"{"org":"https://github.com/acme","post_comments":true}"#);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].login(), "acme");
+        assert!(single[0].post_comments);
+        assert_eq!(
+            load(r#"[{"owner":"a"},{"owner":"b","account":"me"}]"#).len(),
+            2
+        );
+        assert!(load("null").is_empty());
+        assert!(serde_json::from_str::<Settings>("{}")
+            .unwrap()
+            .github
+            .is_empty());
+    }
+
+    #[test]
+    fn approved_work_only_lands_where_it_can() {
+        let mut binding = ProjectBinding::github("acme/thing");
+        binding.integration = serde_json::from_str("\"pull_request\"").unwrap();
+        assert_eq!(binding.effective_integration(), Integration::PullRequest);
+        binding.integration = Integration::Merge;
+        assert_eq!(binding.effective_integration(), Integration::Leave);
+        binding.repo_path = Some("/tmp/thing".into());
+        assert_eq!(binding.effective_integration(), Integration::Merge);
+
+        binding.integration = Integration::PullRequest;
+        binding.isolation = Isolation::InPlace;
+        assert_eq!(binding.effective_integration(), Integration::Leave);
+        let mut flux = ProjectBinding::new("proj1", "/tmp/repo");
+        flux.integration = Integration::PullRequest;
+        assert_eq!(flux.effective_integration(), Integration::Leave);
+    }
+
+    #[test]
+    fn a_connected_repository_needs_no_folder() {
+        let mut settings = Settings::with_starter_profiles();
+        settings.github = vec![GitHubConfig {
+            owner: "acme".into(),
+            ..Default::default()
+        }];
+        let binding = settings.working_binding("Acme/thing").unwrap();
+        assert!(binding.folder().is_none());
+        assert!(settings.working_binding("flux-project").is_none());
+
+        settings.upsert_binding(binding);
+        assert!(settings.validate().is_empty());
+        // Flux has nowhere to clone from, so it still needs one.
+        let mut flux = ProjectBinding::new("proj1", "");
+        flux.repo_path = None;
+        settings.upsert_binding(flux);
+        assert_eq!(settings.validate().len(), 1);
+    }
 
     /// The tag each runner is written under, in settings on disk and across the
     /// bridge to the UI. These strings are duplicated in `ui/src/lib/types.ts`,

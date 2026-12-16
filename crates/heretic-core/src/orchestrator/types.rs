@@ -198,6 +198,12 @@ pub struct RunOutcome {
     pub changes: ChangeSummary,
     /// What to write on the board.
     pub summary: String,
+    /// Why the outcome could not be posted to the board, if it could not.
+    pub comment_error: Option<String>,
+    /// What the reviewer still wanted when the run ran out of attempts.
+    pub review_notes: Option<String>,
+    /// What an approving reviewer left for a person to do before merging.
+    pub before_merge: Vec<String>,
 }
 
 /// A run as stored and shown in the UI.
@@ -232,6 +238,27 @@ pub struct RunRecord {
     /// The branch the work forked from, and would merge back into.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The commit the work started from, which its diff is read against.
+    /// Absent on runs journalled before it was recorded.
+    #[serde(default)]
+    pub fork_point: Option<String>,
+    /// The checkout the branch lives in. Kept with the run because the
+    /// project's folder can be changed afterwards.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Whether that is Heretic's own clone, where merging would show nobody
+    /// anything and a pull request is the way to land the work.
+    #[serde(default)]
+    pub managed_clone: bool,
+    /// The pull request opened for the work.
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    /// What the reviewer still wanted, for a later run to pick up.
+    #[serde(default)]
+    pub review_notes: Option<String>,
+    /// What a person has to do before the approved work is merged.
+    #[serde(default)]
+    pub before_merge: Vec<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
     /// The question the run is paused on, when its status is `Waiting`.
@@ -286,6 +313,10 @@ pub enum Landing {
     OnBranch,
     /// Merged into the base branch.
     Merged,
+    /// Pushed, with a pull request open for it.
+    PullRequest,
+    /// A later run took the work over and carries on from it.
+    Continued,
     /// Branch and worktree deleted.
     Discarded,
 }
@@ -338,6 +369,11 @@ pub trait Workspace: Send + Sync {
 
     /// Commit the work. Returns false when there was nothing to commit.
     async fn commit(&self, message: &str) -> Result<bool, BoardError>;
+
+    /// Whether [`integrate`](Self::integrate) will merge the work.
+    fn merges(&self) -> bool {
+        false
+    }
 
     /// Integrate the work according to the project's setting. A no-op when the
     /// project is configured to leave branches alone.
