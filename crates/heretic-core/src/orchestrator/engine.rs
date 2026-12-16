@@ -33,6 +33,36 @@ fn split_issue_title(task_title: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// The last thing an agent in `role` said. Not every backend repeats its
+/// closing message as a result, so its prose counts too.
+fn last_words(run: &RunRecord, role: Role) -> Option<&str> {
+    run.feed
+        .iter()
+        .rev()
+        .filter(|item| item.role == Some(role))
+        .find_map(|item| match &item.event {
+            AgentEvent::Result {
+                text: Some(text),
+                is_error: false,
+                ..
+            }
+            | AgentEvent::Text { text } => Some(text.trim()).filter(|text| !text.is_empty()),
+            _ => None,
+        })
+}
+
+/// What a run continuing from `run` should be told.
+fn resume_notes(run: &RunRecord) -> String {
+    run.review_notes
+        .clone()
+        .or_else(|| last_words(run, Role::Reviewer).map(str::to_string))
+        .unwrap_or_else(|| {
+            "The previous attempt stopped before it was reviewed. Its work so far is on this \
+branch: check it against the task, then finish it."
+                .to_string()
+        })
+}
+
 /// Mentions the issue without a closing keyword: whether merging finishes the
 /// ticket is for its owner to say.
 fn pull_request_body(number: Option<&str>, run: &RunRecord) -> String {
@@ -40,14 +70,7 @@ fn pull_request_body(number: Option<&str>, run: &RunRecord) -> String {
     if let Some(number) = number {
         body.push_str(&format!("For {number}.\n\n"));
     }
-    let said = run.feed.iter().rev().find_map(|item| match &item.event {
-        AgentEvent::Result {
-            text: Some(text),
-            is_error: false,
-            ..
-        } if item.role == Some(Role::Implementer) => Some(text.trim()),
-        _ => None,
-    });
+    let said = last_words(run, Role::Implementer);
     if let Some(said) = said.filter(|said| !said.is_empty()) {
         let said: String = said.chars().take(50_000).collect();
         body.push_str(&format!("{}\n\n", crate::github::without_mentions(&said)));
@@ -443,6 +466,15 @@ impl Engine {
             }
         }
 
+        // An undecided earlier run left work on this task's branch; carry on
+        // from it instead of having an agent puzzle over it, or redo it.
+        let previous = self
+            .runs()
+            .await
+            .into_iter()
+            .find(|run| run.project_id == project_id && run.task_id == task_id)
+            .filter(|run| run.landing == Landing::OnBranch);
+
         let run_id = uuid::Uuid::new_v4().to_string();
         let context = TaskContext {
             task: task.clone(),
@@ -472,6 +504,7 @@ impl Engine {
             repo_path: None,
             managed_clone: false,
             pr_url: None,
+            review_notes: None,
             worktree_path: None,
             question: None,
             landing: Landing::Nothing,
@@ -501,6 +534,10 @@ impl Engine {
         let config = RunConfig {
             pipeline: binding.pipeline.clone(),
             profiles,
+            resume: previous
+                .as_ref()
+                .filter(|run| run.status != RunStatus::Succeeded)
+                .map(resume_notes),
         };
         let run_id_for_task = run_id.clone();
         tokio::spawn(async move {
@@ -512,6 +549,7 @@ impl Engine {
                     config,
                     source,
                     github,
+                    previous.map(|run| run.id),
                     cancel,
                     answer_rx,
                 )
@@ -531,10 +569,12 @@ impl Engine {
         config: RunConfig,
         source: Arc<dyn TaskSource>,
         github: Option<GitHubClient>,
+        previous: Option<String>,
         cancel: CancelToken,
         answers: mpsc::Receiver<String>,
     ) {
         let task_id = context.task.id.clone();
+        let task_title = context.task.title.clone();
 
         // --- Workspace ---
         // A first run may be cloning for minutes, so it can be stopped here too.
@@ -585,6 +625,12 @@ impl Engine {
         })
         .await;
 
+        // This run has the branch now; two runs must not both offer to land it.
+        if let Some(previous) = previous {
+            self.update(&previous, |run| run.landing = Landing::Continued)
+                .await;
+        }
+
         // --- Progress relay ---
         let (tx, mut rx) = mpsc::channel::<RunProgress>(512);
         let engine = Arc::clone(&self);
@@ -625,6 +671,17 @@ impl Engine {
             let _ = worktree::remove_worktree(&workspace.repo_path, &workspace.path).await;
         }
 
+        if !outcome.result.succeeded() && workspace.branch.is_some() {
+            let title = split_issue_title(&task_title).1;
+            if let Err(error) = worktree::save_unfinished(&workspace.path, title).await {
+                self.prepare_note(
+                    &run_id,
+                    format!("Could not commit the unfinished work: {error}"),
+                )
+                .await;
+            }
+        }
+
         let landing = if merged {
             Landing::Merged
         } else if workspace.branch.is_some() && !outcome.changes.is_empty() {
@@ -634,7 +691,11 @@ impl Engine {
             Landing::Nothing
         };
 
-        self.update(&run_id, |run| run.landing = landing).await;
+        self.update(&run_id, |run| {
+            run.landing = landing;
+            run.review_notes = outcome.review_notes;
+        })
+        .await;
         self.conclude(&run_id, outcome.result, outcome.revisions, outcome.changes)
             .await;
     }
@@ -705,6 +766,7 @@ impl Engine {
                     &task.id,
                     &task.title,
                     Some(&base_branch),
+                    github.is_some(),
                     &env,
                 )
                 .await?;
@@ -1241,6 +1303,7 @@ mod tests {
             repo_path: None,
             managed_clone: false,
             pr_url: None,
+            review_notes: None,
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,
@@ -1274,6 +1337,23 @@ mod tests {
         assert!(!body.contains("@jo"));
         assert!(body.contains("did not finish cleanly"));
         assert_eq!(split_issue_title("Plain — title").0, None);
+    }
+
+    #[test]
+    fn a_continued_run_is_told_what_was_left() {
+        let mut run = a_run_in_flight("run-1");
+        assert!(resume_notes(&run).contains("stopped before it was reviewed"));
+        // As Codex reports it: prose, and no closing result.
+        run.feed.push(RunFeedItem {
+            stage: RunStage::Reviewing,
+            role: Some(Role::Reviewer),
+            event: AgentEvent::Text {
+                text: "Fix the race.".into(),
+            },
+        });
+        assert_eq!(resume_notes(&run), "Fix the race.");
+        run.review_notes = Some("Kept notes".into());
+        assert_eq!(resume_notes(&run), "Kept notes");
     }
 
     #[tokio::test]

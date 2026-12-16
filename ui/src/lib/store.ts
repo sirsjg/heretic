@@ -61,6 +61,8 @@ interface State {
   addProject: (fullName: string) => Promise<boolean>;
   removeProject: (projectId: string) => Promise<void>;
   openPullRequest: (runId: string) => Promise<void>;
+  /** Run a stopped run's task again, from the work it left. */
+  continueRun: (run: RunRecord) => Promise<void>;
   testConnection: () => Promise<void>;
   /** Re-read everything after the connection changes (sign-in, new key, new URL). */
   reconnect: () => Promise<void>;
@@ -410,6 +412,15 @@ export const useStore = create<State>((set, get) => ({
       set({ runs: await api.listRuns() });
       get().notify("info", "Pull request opened.");
       await api.openUrl(url);
+    } catch (error) {
+      get().notify("error", describe(error));
+    }
+  },
+
+  async continueRun(run) {
+    try {
+      const runId = await api.startTask(run.project_id, run.task_id);
+      set({ runs: await api.listRuns(), selectedRunId: runId, screen: "run" });
     } catch (error) {
       get().notify("error", describe(error));
     }

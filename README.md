@@ -133,6 +133,11 @@ stopped, or never satisfies review, the task goes back to **Todo** with a
 blocker recorded on the Flux board — which explains what happened and stops the
 auto loop from retrying the same task forever.
 
+A run that stops short keeps its work on its branch. **Continue** runs the task
+again from there, with the reviewer's outstanding notes and the project's
+current settings; **Run** on the board does the same. Discard the work first to
+start over. Changing **Send back at most** affects runs started afterwards.
+
 An unreadable review verdict is never treated as approval.
 
 <br>

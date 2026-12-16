@@ -418,7 +418,7 @@ export interface PendingQuestion {
 }
 
 /** Where a run's work ended up. */
-export type Landing = "nothing" | "on_branch" | "merged" | "pull_request" | "discarded";
+export type Landing = "nothing" | "on_branch" | "merged" | "pull_request" | "continued" | "discarded";
 
 export type RunResult =
   | { kind: "completed" }

@@ -162,9 +162,17 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The newest revision of `base` to start work from, with a note when that is
 /// not simply the local branch at its remote's tip.
 ///
+/// `prefer_remote` is for work that will land as a pull request: commits only
+/// this machine has would otherwise be published along with it.
+///
 /// Only remote-tracking refs are updated. The user's branch and checkout are
 /// left exactly where they are.
-async fn latest_base(repo: &Path, base: &str, env: &GitEnv) -> (String, Option<String>) {
+async fn latest_base(
+    repo: &Path,
+    base: &str,
+    prefer_remote: bool,
+    env: &GitEnv,
+) -> (String, Option<String>) {
     let local = base.to_string();
     let key = |name: &str| format!("branch.{base}.{name}");
     let (Ok(remote), Ok(merge_ref), Ok(upstream)) = (
@@ -189,6 +197,12 @@ async fn latest_base(repo: &Path, base: &str, env: &GitEnv) -> (String, Option<S
     let stale = problem
         .map(|why| format!("Could not fetch {upstream} ({why}); this may not be the latest code."));
 
+    if prefer_remote && !is_ancestor(repo, base, &upstream).await {
+        let note = format!(
+            "{base} has commits that are not on {upstream}; starting from {upstream} without them, so a pull request holds only this run's work."
+        );
+        return (upstream, Some(stale.unwrap_or(note)));
+    }
     if is_ancestor(repo, &upstream, base).await {
         return (local, stale);
     }
@@ -223,6 +237,7 @@ pub async fn create_worktree(
     task_id: &str,
     task_title: &str,
     base_branch: Option<&str>,
+    prefer_remote: bool,
     env: &GitEnv,
 ) -> Result<Worktree> {
     ensure_repository(repo).await?;
@@ -232,13 +247,18 @@ pub async fn create_worktree(
         _ => current_branch(repo).await?,
     };
 
-    let (start, note) = latest_base(repo, &base, env).await;
+    let (start, note) = latest_base(repo, &base, prefer_remote, env).await;
 
     let branch = branch_name(task_id, task_title);
     let path = root.join(task_id);
 
     // A leftover worktree from an interrupted run would block creation.
     if path.exists() {
+        // Its work may be all there is of that run, so it is kept on the
+        // branch first; better to refuse than to lose it.
+        if is_repository(&path).await {
+            save_unfinished(&path, task_title).await?;
+        }
         let _ = remove_worktree(repo, &path).await;
     }
     if let Some(parent) = path.parent() {
@@ -452,6 +472,19 @@ pub async fn commit_all(worktree: &Path, message: &str) -> Result<bool> {
     }
 
     git(worktree, &["commit", "-m", message]).await?;
+    Ok(true)
+}
+
+/// Commit whatever a stopped run left behind, so that nothing which later
+/// clears the worktree can lose it. Hooks are skipped: they judge finished
+/// work, and refusing this would only leave it unprotected.
+pub async fn save_unfinished(worktree: &Path, title: &str) -> Result<bool> {
+    if !is_dirty(worktree).await? {
+        return Ok(false);
+    }
+    git(worktree, &["add", "-A"]).await?;
+    let message = format!("Unfinished: {title}");
+    git(worktree, &["commit", "--no-verify", "-m", &message]).await?;
     Ok(true)
 }
 
@@ -1058,7 +1091,7 @@ mod tests {
         let (origin, clone, root) = stale_clone("stale").await;
         let before = git(&clone, &["rev-parse", "main"]).await.unwrap();
 
-        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, false, &[])
             .await
             .unwrap();
         assert!(tree.path.join("upstream.txt").exists());
@@ -1098,12 +1131,12 @@ mod tests {
         commit_all(&clone, "Half done").await.unwrap();
         git(&clone, &["checkout", "-q", "main"]).await.unwrap();
 
-        let a = create_worktree(&clone, &root, "a", "Empty", None, &[])
+        let a = create_worktree(&clone, &root, "a", "Empty", None, false, &[])
             .await
             .unwrap();
         assert!(a.path.join("upstream.txt").exists());
 
-        let b = create_worktree(&clone, &root, "b", "Worked", None, &[])
+        let b = create_worktree(&clone, &root, "b", "Worked", None, false, &[])
             .await
             .unwrap();
         assert!(b.path.join("half.txt").exists());
@@ -1138,7 +1171,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_is_published_without_the_users_unpushed_commits() {
         let (origin, clone, root) = stale_clone("publish").await;
-        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, false, &[])
             .await
             .unwrap();
         std::fs::write(tree.path.join("mine.txt"), "x\n").unwrap();
@@ -1160,7 +1193,7 @@ mod tests {
         git(&clone, &["merge", "-q", "origin/main"]).await.unwrap();
         std::fs::write(clone.join("private.txt"), "wip\n").unwrap();
         commit_all(&clone, "Not pushed").await.unwrap();
-        let tree = create_worktree(&clone, &root, "u", "Fix", None, &[])
+        let tree = create_worktree(&clone, &root, "u", "Fix", None, false, &[])
             .await
             .unwrap();
         let refused = publish_branch(
@@ -1197,10 +1230,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_again_keeps_what_the_last_run_left_uncommitted() {
+        let repo = fixture_repo("keep").await;
+        let root = repo.with_extension("worktrees");
+        let first = create_worktree(&repo, &root, "t", "Fix", None, false, &[])
+            .await
+            .unwrap();
+        std::fs::write(first.path.join("half.txt"), "half\n").unwrap();
+
+        let second = create_worktree(&repo, &root, "t", "Fix", None, false, &[])
+            .await
+            .unwrap();
+        assert!(second.path.join("half.txt").exists());
+        let changes = summarise_changes(&second.path, &second.fork_point)
+            .await
+            .unwrap();
+        assert_eq!(changes.files, ["half.txt"]);
+        clean_up(&[&repo, &root]);
+    }
+
+    #[tokio::test]
+    async fn pull_request_work_leaves_out_local_only_commits() {
+        let (origin, clone, root) = stale_clone("prefer").await;
+        std::fs::write(clone.join("private.txt"), "wip\n").unwrap();
+        commit_all(&clone, "Only here").await.unwrap();
+
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, true, &[])
+            .await
+            .unwrap();
+        assert!(tree.path.join("upstream.txt").exists());
+        assert!(!tree.path.join("private.txt").exists());
+        assert!(tree.note.unwrap().contains("not on origin/main"));
+        clean_up(&[&origin, &clone, &root]);
+    }
+
+    #[tokio::test]
     async fn an_unreachable_remote_warns_and_works_from_disk() {
         let (origin, clone, root) = stale_clone("offline").await;
         std::fs::remove_dir_all(&origin).unwrap();
-        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, false, &[])
             .await
             .unwrap();
         assert!(tree.note.unwrap().contains("Could not fetch"));
@@ -1232,7 +1300,7 @@ mod tests {
         let repo = fixture_repo("create").await;
         let root = repo.join("..").join("heretic-worktrees-create");
 
-        let worktree = create_worktree(&repo, &root, "task1", "Add a feature", None, &[])
+        let worktree = create_worktree(&repo, &root, "task1", "Add a feature", None, false, &[])
             .await
             .unwrap();
 
@@ -1254,7 +1322,7 @@ mod tests {
     async fn changes_are_summarised_including_untracked_files() {
         let repo = fixture_repo("summary").await;
         let root = repo.join("..").join("heretic-worktrees-summary");
-        let worktree = create_worktree(&repo, &root, "task2", "Work", None, &[])
+        let worktree = create_worktree(&repo, &root, "task2", "Work", None, false, &[])
             .await
             .unwrap();
 
@@ -1276,7 +1344,7 @@ mod tests {
     async fn an_untouched_worktree_reports_no_changes() {
         let repo = fixture_repo("clean").await;
         let root = repo.join("..").join("heretic-worktrees-clean");
-        let worktree = create_worktree(&repo, &root, "task3", "Nothing", None, &[])
+        let worktree = create_worktree(&repo, &root, "task3", "Nothing", None, false, &[])
             .await
             .unwrap();
 
@@ -1293,7 +1361,7 @@ mod tests {
     async fn work_can_be_committed_and_merged_back() {
         let repo = fixture_repo("merge").await;
         let root = repo.join("..").join("heretic-worktrees-merge");
-        let worktree = create_worktree(&repo, &root, "task4", "Add file", None, &[])
+        let worktree = create_worktree(&repo, &root, "task4", "Add file", None, false, &[])
             .await
             .unwrap();
 
@@ -1312,7 +1380,7 @@ mod tests {
     async fn a_dirty_main_checkout_refuses_the_merge() {
         let repo = fixture_repo("dirty").await;
         let root = repo.join("..").join("heretic-worktrees-dirty");
-        let worktree = create_worktree(&repo, &root, "task5", "Add file", None, &[])
+        let worktree = create_worktree(&repo, &root, "task5", "Add file", None, false, &[])
             .await
             .unwrap();
         std::fs::write(worktree.path.join("feature.txt"), "shipped\n").unwrap();
@@ -1332,7 +1400,7 @@ mod tests {
     async fn discarded_work_removes_both_the_worktree_and_the_branch() {
         let repo = fixture_repo("discard").await;
         let root = repo.join("..").join("heretic-worktrees-discard");
-        let worktree = create_worktree(&repo, &root, "task7", "Throwaway", None, &[])
+        let worktree = create_worktree(&repo, &root, "task7", "Throwaway", None, false, &[])
             .await
             .unwrap();
 
@@ -1361,7 +1429,7 @@ mod tests {
         // discarding exists for.
         let repo = fixture_repo("unmerged").await;
         let root = repo.join("..").join("heretic-worktrees-unmerged");
-        let worktree = create_worktree(&repo, &root, "task8", "Rejected", None, &[])
+        let worktree = create_worktree(&repo, &root, "task8", "Rejected", None, false, &[])
             .await
             .unwrap();
 
@@ -1382,7 +1450,7 @@ mod tests {
     async fn merged_work_is_recognised_as_landed() {
         let repo = fixture_repo("landed").await;
         let root = repo.join("..").join("heretic-worktrees-landed");
-        let worktree = create_worktree(&repo, &root, "task9", "Landing", None, &[])
+        let worktree = create_worktree(&repo, &root, "task9", "Landing", None, false, &[])
             .await
             .unwrap();
 
@@ -1402,7 +1470,7 @@ mod tests {
     async fn changed_files_report_status_and_counts() {
         let repo = fixture_repo("files").await;
         let root = repo.join("..").join("heretic-worktrees-files");
-        let worktree = create_worktree(&repo, &root, "task10", "Touch things", None, &[])
+        let worktree = create_worktree(&repo, &root, "task10", "Touch things", None, false, &[])
             .await
             .unwrap();
 
@@ -1441,7 +1509,7 @@ mod tests {
     async fn a_rename_keeps_the_path_it_came_from() {
         let repo = fixture_repo("rename").await;
         let root = repo.join("..").join("heretic-worktrees-rename");
-        let worktree = create_worktree(&repo, &root, "task11", "Move a file", None, &[])
+        let worktree = create_worktree(&repo, &root, "task11", "Move a file", None, false, &[])
             .await
             .unwrap();
 
@@ -1465,7 +1533,7 @@ mod tests {
     async fn history_is_readable_before_and_after_a_merge() {
         let repo = fixture_repo("history").await;
         let root = repo.join("..").join("heretic-worktrees-history");
-        let worktree = create_worktree(&repo, &root, "task12", "Two commits", None, &[])
+        let worktree = create_worktree(&repo, &root, "task12", "Two commits", None, false, &[])
             .await
             .unwrap();
 
@@ -1529,7 +1597,7 @@ mod tests {
     async fn a_diff_is_produced_for_the_reviewer() {
         let repo = fixture_repo("diff").await;
         let root = repo.join("..").join("heretic-worktrees-diff");
-        let worktree = create_worktree(&repo, &root, "task6", "Change", None, &[])
+        let worktree = create_worktree(&repo, &root, "task6", "Change", None, false, &[])
             .await
             .unwrap();
 

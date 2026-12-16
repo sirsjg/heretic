@@ -315,6 +315,7 @@ mod tests {
             repo_path: None,
             managed_clone: false,
             pr_url: None,
+            review_notes: None,
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,

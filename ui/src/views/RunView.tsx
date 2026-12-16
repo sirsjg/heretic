@@ -69,6 +69,7 @@ export function RunView() {
     dismissRun,
     integrateRun,
     openPullRequest,
+    continueRun,
     discardRunWork,
     answerQuestion,
   } = useStore();
@@ -146,6 +147,7 @@ export function RunView() {
           onReview={() => openTab("changes")}
           onIntegrate={() => void integrateRun(run.id)}
           onOpenPullRequest={() => openPullRequest(run.id)}
+          onContinue={() => continueRun(run)}
           onDiscard={() => void discardRunWork(run.id)}
           onAnswer={(answer) => void answerQuestion(run.id, answer)}
         />
@@ -385,6 +387,7 @@ function Feed({
   onReview,
   onIntegrate,
   onOpenPullRequest,
+  onContinue,
   onDiscard,
   onAnswer,
 }: {
@@ -392,6 +395,7 @@ function Feed({
   onReview: () => void;
   onIntegrate: () => void;
   onOpenPullRequest: () => Promise<void>;
+  onContinue: () => Promise<void>;
   onDiscard: () => void;
   onAnswer: (answer: string) => void;
 }) {
@@ -449,6 +453,7 @@ function Feed({
               onReview={onReview}
               onIntegrate={onIntegrate}
               onOpenPullRequest={onOpenPullRequest}
+              onContinue={onContinue}
               onDiscard={onDiscard}
             />
             <RunStats run={run} />
@@ -466,16 +471,20 @@ function Outcome({
   onReview,
   onIntegrate,
   onOpenPullRequest,
+  onContinue,
   onDiscard,
 }: {
   run: RunRecord;
   onReview: () => void;
   onIntegrate: () => void;
   onOpenPullRequest: () => Promise<void>;
+  onContinue: () => Promise<void>;
   onDiscard: () => void;
 }) {
   const changed = run.changes.files_changed;
   const [opening, setOpening] = useState(false);
+  const [continuing, setContinuing] = useState(false);
+  const unfinished = run.status !== "succeeded";
   // Only a GitHub project has a managed clone, and a run outlives its project's
   // place in the sidebar.
   const onGitHub = useStore(
@@ -527,10 +536,25 @@ function Outcome({
             <span className="font-mono">{run.base_branch ?? "the base branch"}</span>{" "}
             until {run.managed_clone ? "a pull request is merged" : "you merge it"}.
           </p>
-          {onGitHub && (
+          {unfinished && (
             <Button
               size="sm"
               variant="primary"
+              disabled={continuing}
+              title="Carries on from this work with the reviewer's notes, using the project's current settings"
+              onClick={async () => {
+                setContinuing(true);
+                await onContinue();
+                setContinuing(false);
+              }}
+            >
+              {continuing ? "Starting…" : "Continue"}
+            </Button>
+          )}
+          {onGitHub && (
+            <Button
+              size="sm"
+              variant={unfinished ? "secondary" : "primary"}
               disabled={opening}
               title="Pushes the branch to GitHub and opens a pull request"
               onClick={async () => {
@@ -545,7 +569,7 @@ function Outcome({
           {!run.managed_clone && (
             <Button
               size="sm"
-              variant={onGitHub ? "secondary" : "primary"}
+              variant={onGitHub || unfinished ? "secondary" : "primary"}
               onClick={onIntegrate}
             >
               Merge into {run.base_branch ?? "base"}
@@ -567,6 +591,12 @@ function Outcome({
           >
             View pull request
           </button>
+        </p>
+      )}
+
+      {run.landing === "continued" && (
+        <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">
+          A later run of this task carried on from this work.
         </p>
       )}
 

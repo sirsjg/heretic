@@ -200,6 +200,8 @@ pub struct RunOutcome {
     pub summary: String,
     /// Why the outcome could not be posted to the board, if it could not.
     pub comment_error: Option<String>,
+    /// What the reviewer still wanted when the run ran out of attempts.
+    pub review_notes: Option<String>,
 }
 
 /// A run as stored and shown in the UI.
@@ -249,6 +251,9 @@ pub struct RunRecord {
     /// The pull request opened for the work.
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// What the reviewer still wanted, for a later run to pick up.
+    #[serde(default)]
+    pub review_notes: Option<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
     /// The question the run is paused on, when its status is `Waiting`.
@@ -305,6 +310,8 @@ pub enum Landing {
     Merged,
     /// Pushed, with a pull request open for it.
     PullRequest,
+    /// A later run took the work over and carries on from it.
+    Continued,
     /// Branch and worktree deleted.
     Discarded,
 }

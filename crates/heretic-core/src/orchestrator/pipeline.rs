@@ -22,6 +22,9 @@ use tokio::sync::mpsc;
 pub struct RunConfig {
     pub pipeline: Pipeline,
     pub profiles: BTreeMap<Role, ModelProfile>,
+    /// What an earlier run of this task still had to do. Its work is already
+    /// in the workspace, so this run revises it rather than planning afresh.
+    pub resume: Option<String>,
 }
 
 impl RunConfig {
@@ -101,7 +104,7 @@ pub async fn execute_run(
 
     // --- Planning -------------------------------------------------------------
     let mut brief: Option<String> = None;
-    if config.pipeline.plan {
+    if config.pipeline.plan && config.resume.is_none() {
         match config.profile(Role::Orchestrator) {
             Some(planner) => {
                 let prompt = prompt::planner_prompt(&context);
@@ -142,7 +145,8 @@ pub async fn execute_run(
 
     // --- Implement, review, revise -------------------------------------------
     let mut revisions: u32 = 0;
-    let mut revision_notes: Option<String> = None;
+    let mut revision_notes: Option<String> = config.resume.clone();
+    let mut unresolved: Option<String> = None;
     let mut implementer_summary = String::new();
 
     let outcome_result = loop {
@@ -239,6 +243,7 @@ pub async fn execute_run(
             }
             Verdict::ChangesRequested => {
                 if revisions >= config.pipeline.max_revisions {
+                    unresolved = Some(review_text);
                     break RunResult::NeedsAttention {
                         reason: format!(
                             "Review still requested changes after {} attempt(s).",
@@ -358,7 +363,7 @@ pub async fn execute_run(
             .await;
     }
 
-    finish(
+    let mut outcome = finish(
         board,
         &task_id,
         Some(&implementer_name),
@@ -367,7 +372,9 @@ pub async fn execute_run(
         changes,
         &implementer_summary,
     )
-    .await
+    .await;
+    outcome.review_notes = unresolved;
+    outcome
 }
 
 enum StageResult {
@@ -767,6 +774,7 @@ async fn finish(
         changes,
         summary,
         comment_error,
+        review_notes: None,
     }
 }
 
@@ -1194,7 +1202,11 @@ mod tests {
         for role in roles {
             profiles.insert(*role, profile(role.as_str()));
         }
-        RunConfig { pipeline, profiles }
+        RunConfig {
+            pipeline,
+            profiles,
+            resume: None,
+        }
     }
 
     fn context() -> TaskContext {
@@ -1501,6 +1513,44 @@ mod tests {
         assert!(no_changes_reason(" \n").ends_with("did not say why."));
         let long = no_changes_reason(&"é word ".repeat(200));
         assert!(long.ends_with('…') && long.chars().count() < 360);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_starts_from_the_reviewers_notes() {
+        let board = FakeBoard::default();
+        let workspace = FakeWorkspace::with_changes();
+        let script = || {
+            ScriptedExecutor::with(Role::Implementer, vec![StageScript::Says("done".into())]).and(
+                Role::Reviewer,
+                vec![StageScript::Says(
+                    "Handle the empty case.\nVERDICT: CHANGES_REQUESTED".into(),
+                )],
+            )
+        };
+        let mut setup = config(
+            Pipeline {
+                max_revisions: 0,
+                ..Pipeline::default()
+            },
+            &[Role::Implementer, Role::Reviewer],
+        );
+        let (outcome, _) = run(
+            setup.clone(),
+            &board,
+            &workspace,
+            &script(),
+            CancelToken::new(),
+        )
+        .await;
+        let notes = outcome.review_notes.expect("the notes are kept");
+        assert!(notes.contains("Handle the empty case."));
+
+        setup.resume = Some(notes);
+        let executor = script();
+        run(setup, &board, &workspace, &executor, CancelToken::new()).await;
+        let prompts = executor.prompts_for(Role::Implementer);
+        assert!(prompts[0].contains("do not start over"));
+        assert!(prompts[0].contains("Handle the empty case."));
     }
 
     #[tokio::test]
