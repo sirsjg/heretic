@@ -13,7 +13,7 @@ use crate::history::RunHistory;
 use crate::linear::LinearClient;
 use crate::model::{SourceKind, Task};
 use crate::paths;
-use crate::prompt::TaskContext;
+use crate::prompt::{parse_verdict, TaskContext, Verdict};
 use crate::runner::{build_command, run_agent, AgentEvent, AgentOutcome, CancelToken};
 use crate::selection::BoardSnapshot;
 use crate::source::{SourceBoard, SourceError, TaskSource};
@@ -36,11 +36,16 @@ fn split_issue_title(task_title: &str) -> (Option<&str>, &str) {
 /// The last thing an agent in `role` said. Not every backend repeats its
 /// closing message as a result, so its prose counts too.
 fn last_words(run: &RunRecord, role: Role) -> Option<&str> {
+    words(run, role).next()
+}
+
+/// Everything an agent in `role` said, latest first.
+fn words(run: &RunRecord, role: Role) -> impl Iterator<Item = &str> {
     run.feed
         .iter()
         .rev()
-        .filter(|item| item.role == Some(role))
-        .find_map(|item| match &item.event {
+        .filter(move |item| item.role == Some(role))
+        .filter_map(|item| match &item.event {
             AgentEvent::Result {
                 text: Some(text),
                 is_error: false,
@@ -55,9 +60,15 @@ fn last_words(run: &RunRecord, role: Role) -> Option<&str> {
 fn resume_notes(run: &RunRecord) -> String {
     run.review_notes
         .clone()
-        .or_else(|| last_words(run, Role::Reviewer).map(str::to_string))
+        .or_else(|| {
+            // Only a finished review: one cut short has said what it is about
+            // to look at, not what is wrong.
+            words(run, Role::Reviewer)
+                .find(|text| parse_verdict(text) == Verdict::ChangesRequested)
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| {
-            "The previous attempt stopped before it was reviewed. Its work so far is on this \
+            "The previous attempt stopped before its review was settled. Its work so far is on this \
 branch: check it against the task, then finish it."
                 .to_string()
         })
@@ -1352,16 +1363,24 @@ mod tests {
     #[test]
     fn a_continued_run_is_told_what_was_left() {
         let mut run = a_run_in_flight("run-1");
-        assert!(resume_notes(&run).contains("stopped before it was reviewed"));
+        assert!(resume_notes(&run).contains("stopped before its review"));
         // As Codex reports it: prose, and no closing result.
         run.feed.push(RunFeedItem {
             stage: RunStage::Reviewing,
             role: Some(Role::Reviewer),
             event: AgentEvent::Text {
-                text: "Fix the race.".into(),
+                text: "Fix the race.\nVERDICT: CHANGES_REQUESTED".into(),
             },
         });
-        assert_eq!(resume_notes(&run), "Fix the race.");
+        // A second review, interrupted as it began.
+        run.feed.push(RunFeedItem {
+            stage: RunStage::Reviewing,
+            role: Some(Role::Reviewer),
+            event: AgentEvent::Text {
+                text: "I'll trace the paths first.".into(),
+            },
+        });
+        assert!(resume_notes(&run).starts_with("Fix the race."));
         run.review_notes = Some("Kept notes".into());
         assert_eq!(resume_notes(&run), "Kept notes");
     }
