@@ -112,8 +112,8 @@ impl RunnerKind {
 
 /// How hard a model should think before acting.
 ///
-/// Backends spell this differently — a thinking-token budget for Claude Code, a
-/// named effort for Codex and OpenCode — so the profile stores the intent and
+/// Backends spell this differently — a flag for Claude Code, configuration for
+/// Codex and OpenCode — so the profile stores the intent and
 /// the command builder translates it. `None` leaves the backend's default
 /// untouched, which is the right choice for models that do not reason at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

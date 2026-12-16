@@ -112,9 +112,14 @@ pub fn build_command(profile: &ModelProfile, prompt: &str) -> AgentCommand {
             if profile.autonomous {
                 args.push("--dangerously-skip-permissions".into());
             }
-            // Claude Code takes its thinking budget from the environment, not a
-            // flag. The profile's own env wins over the derived value.
+            // Current models take an effort level and ignore a token budget;
+            // Haiku 4.5 is the reverse. Each ignores the other's, so send both.
+            // Whatever the profile sets for itself wins.
             if let Some(effort) = profile.reasoning_effort {
+                if !profile.extra_args.iter().any(|a| a.starts_with("--effort")) {
+                    args.push("--effort".into());
+                    args.push(effort.as_str().into());
+                }
                 env.entry("MAX_THINKING_TOKENS".into())
                     .or_insert_with(|| effort.thinking_tokens().to_string());
             }
@@ -383,14 +388,19 @@ mod tests {
     }
 
     #[test]
-    fn claude_reasoning_effort_becomes_a_thinking_budget() {
+    fn claude_reasoning_effort_is_a_flag_and_a_thinking_budget() {
         let mut p = profile(RunnerKind::ClaudeCode);
         p.reasoning_effort = Some(ReasoningEffort::High);
         let command = build_command(&p, "hi");
+        assert!(command.args.join(" ").contains("--effort high"));
         assert_eq!(
             command.env.get("MAX_THINKING_TOKENS").map(String::as_str),
             Some("31999")
         );
+
+        p.extra_args = vec!["--effort".into(), "max".into()];
+        let joined = build_command(&p, "hi").args.join(" ");
+        assert!(!joined.contains("--effort high") && joined.contains("--effort max"));
     }
 
     #[test]
@@ -409,6 +419,7 @@ mod tests {
     fn no_reasoning_effort_leaves_the_backend_default_alone() {
         let claude = build_command(&profile(RunnerKind::ClaudeCode), "hi");
         assert!(!claude.env.contains_key("MAX_THINKING_TOKENS"));
+        assert!(!claude.args.iter().any(|a| a == "--effort"));
 
         let codex = build_command(&profile(RunnerKind::Codex), "hi");
         assert!(!codex.args.join(" ").contains("model_reasoning_effort"));
