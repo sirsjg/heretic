@@ -198,6 +198,8 @@ pub struct RunOutcome {
     pub changes: ChangeSummary,
     /// What to write on the board.
     pub summary: String,
+    /// Why the outcome could not be posted to the board, if it could not.
+    pub comment_error: Option<String>,
 }
 
 /// A run as stored and shown in the UI.

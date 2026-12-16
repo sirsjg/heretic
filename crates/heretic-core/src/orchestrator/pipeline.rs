@@ -66,6 +66,7 @@ pub async fn execute_run(
             },
             0,
             ChangeSummary::default(),
+            "",
         )
         .await;
     };
@@ -89,6 +90,7 @@ pub async fn execute_run(
             },
             0,
             ChangeSummary::default(),
+            "",
         )
         .await;
     }
@@ -187,7 +189,7 @@ pub async fn execute_run(
         let changes = workspace.summarise().await.unwrap_or_default();
         if changes.is_empty() {
             break RunResult::NeedsAttention {
-                reason: "The implementer made no changes.".into(),
+                reason: no_changes_reason(&implementer_summary),
             };
         }
 
@@ -325,6 +327,7 @@ pub async fn execute_run(
                 },
                 revisions,
                 changes,
+                &implementer_summary,
             )
             .await;
         }
@@ -341,6 +344,7 @@ pub async fn execute_run(
                 },
                 revisions,
                 changes,
+                &implementer_summary,
             )
             .await;
         }
@@ -361,6 +365,7 @@ pub async fn execute_run(
         outcome_result,
         revisions,
         changes,
+        &implementer_summary,
     )
     .await
 }
@@ -716,6 +721,7 @@ async fn cancelled(
         RunResult::Cancelled,
         revisions,
         changes,
+        "",
     )
     .await
 }
@@ -732,10 +738,15 @@ async fn finish(
     result: RunResult,
     revisions: u32,
     changes: ChangeSummary,
+    agent_summary: &str,
 ) -> RunOutcome {
-    let summary = compose_summary(&result, revisions, &changes);
+    let summary = compose_summary(&result, revisions, &changes, agent_summary);
 
-    let _ = board.comment(task_id, &summary, agent_name).await;
+    let comment_error = board
+        .comment(task_id, &summary, agent_name)
+        .await
+        .err()
+        .map(|error| error.to_string());
 
     if result.succeeded() {
         let _ = board
@@ -755,6 +766,7 @@ async fn finish(
         revisions,
         changes,
         summary,
+        comment_error,
     }
 }
 
@@ -764,10 +776,40 @@ fn blocker_text(result: &RunResult) -> String {
         RunResult::Failed { stage, .. } => {
             format!("failed during {}", stage.label().to_lowercase())
         }
+        // Already cut to length, and the agent's explanation is the point.
+        RunResult::NeedsAttention { reason } if reason.starts_with(NO_CHANGES) => reason.clone(),
         RunResult::NeedsAttention { reason } => first_sentence(reason),
         RunResult::Completed => "completed".to_string(),
     };
     format!("Heretic: {detail}")
+}
+
+const NO_CHANGES: &str = "The implementer made no changes";
+
+/// Why a run changed nothing, in the agent's own words.
+///
+/// Changing nothing is often the right answer — the fix is already merged, or
+/// the rest is not a code change — and only the agent's closing message says
+/// which. Its opening paragraph is enough to act on; the feed has the rest.
+fn no_changes_reason(summary: &str) -> String {
+    const LIMIT: usize = 300;
+
+    let paragraph = summary
+        .split("\n\n")
+        .map(|p| p.replace(['*', '`'], ""))
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|p| !p.is_empty() && !p.starts_with('#'));
+    let Some(mut text) = paragraph else {
+        return format!("{NO_CHANGES}, and did not say why.");
+    };
+    if text.chars().count() > LIMIT {
+        text = text.chars().take(LIMIT).collect();
+        if let Some(space) = text.rfind(' ') {
+            text.truncate(space);
+        }
+        text.push('…');
+    }
+    format!("{NO_CHANGES}. It said: {text}")
 }
 
 fn first_sentence(text: &str) -> String {
@@ -778,9 +820,39 @@ fn first_sentence(text: &str) -> String {
     }
 }
 
-/// The comment written back to Flux — the durable record of what happened.
-fn compose_summary(result: &RunResult, revisions: u32, changes: &ChangeSummary) -> String {
-    let mut out = format!("**Heretic — {}**\n\n", result.describe());
+/// The comment written back to the board — the durable record of what happened.
+fn compose_summary(
+    result: &RunResult,
+    revisions: u32,
+    changes: &ChangeSummary,
+    agent_summary: &str,
+) -> String {
+    let heading = match result {
+        RunResult::Completed => "Completed".to_string(),
+        RunResult::Cancelled => "Stopped".to_string(),
+        RunResult::Failed { stage, .. } => {
+            format!("Failed during {}", stage.label().to_lowercase())
+        }
+        RunResult::NeedsAttention { .. } => "Needs attention".to_string(),
+    };
+    let mut out = format!("**Heretic — {heading}**\n\n");
+
+    // The agent's own account, where it explains the outcome. Elsewhere it
+    // would be describing work that a review or a failure has overruled.
+    let agent_summary = agent_summary.trim();
+    let detail = match result {
+        RunResult::Completed => agent_summary,
+        RunResult::NeedsAttention { reason }
+            if reason.starts_with(NO_CHANGES) && !agent_summary.is_empty() =>
+        {
+            agent_summary
+        }
+        RunResult::Failed { reason, .. } | RunResult::NeedsAttention { reason } => reason.trim(),
+        RunResult::Cancelled => "",
+    };
+    if !detail.is_empty() {
+        out.push_str(&format!("{detail}\n\n"));
+    }
 
     if changes.is_empty() {
         out.push_str("No files were changed.\n");
@@ -805,10 +877,6 @@ fn compose_summary(result: &RunResult, revisions: u32, changes: &ChangeSummary) 
         out.push_str(&format!(
             "\nReview sent the work back {revisions} time(s) before this outcome.\n"
         ));
-    }
-
-    if let RunResult::Failed { reason, .. } | RunResult::NeedsAttention { reason } = result {
-        out.push_str(&format!("\n{}\n", reason.trim()));
     }
 
     out
@@ -1387,6 +1455,52 @@ mod tests {
         assert!(board.blockers_set()[0].starts_with("Heretic:"));
         // Nothing is merged when review never passed.
         assert!(!*workspace.integrated.lock().unwrap());
+    }
+
+    #[test]
+    fn the_comment_carries_the_agents_whole_explanation_once() {
+        let said = "I made no code changes.\n\n| a | b |\n\nPromote it.";
+        let comment = compose_summary(
+            &RunResult::NeedsAttention {
+                reason: no_changes_reason(said),
+            },
+            0,
+            &ChangeSummary::default(),
+            said,
+        );
+        assert!(comment.contains(said));
+        assert_eq!(comment.matches("I made no code changes").count(), 1);
+
+        // A rejected run does not get to repeat its own claims.
+        let rejected = compose_summary(
+            &RunResult::NeedsAttention {
+                reason: "Review still requested changes.".into(),
+            },
+            0,
+            &ChangeSummary::default(),
+            "All done!",
+        );
+        assert!(!rejected.contains("All done!"));
+    }
+
+    #[test]
+    fn a_run_that_changed_nothing_says_why() {
+        let reason = no_changes_reason(
+            "**I made no code changes.** The fix is already merged to `main`.\n\n**What fixes it**\n",
+        );
+        assert_eq!(
+            reason,
+            "The implementer made no changes. It said: I made no code changes. The fix is already merged to main."
+        );
+        // The ticket shows all of it, not just the first sentence.
+        let blocker = blocker_text(&RunResult::NeedsAttention {
+            reason: reason.clone(),
+        });
+        assert_eq!(blocker, format!("Heretic: {reason}"));
+
+        assert!(no_changes_reason(" \n").ends_with("did not say why."));
+        let long = no_changes_reason(&"é word ".repeat(200));
+        assert!(long.ends_with('…') && long.chars().count() < 360);
     }
 
     #[tokio::test]

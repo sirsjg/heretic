@@ -517,6 +517,19 @@ impl Engine {
         .await;
         let _ = relay.await;
 
+        // A run's outcome going unreported must not itself go unreported.
+        if let Some(error) = &outcome.comment_error {
+            let message = format!("Could not comment on the ticket: {error}");
+            let note = RunProgress::Note {
+                message: message.clone(),
+            };
+            self.apply_progress(&run_id, note).await;
+            self.emit(EngineEvent::Notice {
+                level: "error".into(),
+                message,
+            });
+        }
+
         // Tidy up the worktree once the work has been merged; otherwise leave it
         // so the user can inspect what happened.
         let merged = outcome.result.succeeded()
