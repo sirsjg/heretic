@@ -311,6 +311,7 @@ mod tests {
             revisions: 0,
             branch: Some("heretic/task1".into()),
             base_branch: Some("main".into()),
+            fork_point: None,
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,

@@ -234,6 +234,10 @@ pub struct RunRecord {
     /// The branch the work forked from, and would merge back into.
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// The commit the work started from, which its diff is read against.
+    /// Absent on runs journalled before it was recorded.
+    #[serde(default)]
+    pub fork_point: Option<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
     /// The question the run is paused on, when its status is `Waiting`.

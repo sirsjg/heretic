@@ -39,6 +39,8 @@ struct GitWorkspace {
     /// The project's main checkout, used for merging.
     repo_path: PathBuf,
     base_branch: String,
+    /// What the run's changes are measured against.
+    diff_base: String,
     branch: Option<String>,
     integration: Integration,
 }
@@ -50,12 +52,12 @@ impl Workspace for GitWorkspace {
     }
 
     async fn summarise(&self) -> Result<ChangeSummary, BoardError> {
-        Ok(worktree::summarise_changes(&self.path, &self.base_branch).await?)
+        Ok(worktree::summarise_changes(&self.path, &self.diff_base).await?)
     }
 
     async fn diff(&self) -> Result<String, BoardError> {
         // 200 KB is enough for a task-sized change and still fits a review prompt.
-        Ok(worktree::full_diff(&self.path, &self.base_branch, 200_000).await?)
+        Ok(worktree::full_diff(&self.path, &self.diff_base, 200_000).await?)
     }
 
     async fn commit(&self, message: &str) -> Result<bool, BoardError> {
@@ -403,6 +405,7 @@ impl Engine {
             revisions: 0,
             branch: None,
             base_branch: None,
+            fork_point: None,
             worktree_path: None,
             question: None,
             landing: Landing::Nothing,
@@ -495,6 +498,10 @@ impl Engine {
             run.stage = RunStage::Preparing;
             run.branch = workspace.branch.clone();
             run.base_branch = Some(workspace.base_branch.clone());
+            run.fork_point = workspace
+                .branch
+                .is_some()
+                .then(|| workspace.diff_base.clone());
             run.worktree_path = Some(workspace.path.display().to_string());
         })
         .await;
@@ -559,8 +566,6 @@ impl Engine {
         binding: &ProjectBinding,
         task: &Task,
     ) -> Result<GitWorkspace, EngineError> {
-        let _ = run_id;
-
         if !worktree::is_repository(&binding.repo_path).await {
             return Err(EngineError::Git(worktree::GitError::NotARepository {
                 path: binding.repo_path.display().to_string(),
@@ -576,6 +581,7 @@ impl Engine {
             Isolation::InPlace => Ok(GitWorkspace {
                 path: binding.repo_path.clone(),
                 repo_path: binding.repo_path.clone(),
+                diff_base: base_branch.clone(),
                 base_branch,
                 branch: None,
                 integration: Integration::Leave,
@@ -586,19 +592,32 @@ impl Engine {
                     path,
                     branch,
                     base_branch,
+                    fork_point,
+                    note,
                 } = worktree::create_worktree(
                     &binding.repo_path,
                     &root,
                     &task.id,
                     &task.title,
                     Some(&base_branch),
+                    &[],
                 )
                 .await?;
+
+                if let Some(text) = note {
+                    let item = RunFeedItem {
+                        stage: RunStage::Preparing,
+                        role: None,
+                        event: AgentEvent::Raw { text },
+                    };
+                    self.push_feed(run_id, item).await;
+                }
 
                 Ok(GitWorkspace {
                     path,
                     repo_path: binding.repo_path.clone(),
                     base_branch,
+                    diff_base: fork_point,
                     branch: Some(branch),
                     integration: binding.integration,
                 })
@@ -853,8 +872,9 @@ impl Engine {
         }
 
         let base = run
-            .base_branch
+            .fork_point
             .clone()
+            .or_else(|| run.base_branch.clone())
             .or_else(|| binding.base_branch.clone())
             .unwrap_or_else(|| "HEAD".to_string());
 
@@ -1030,6 +1050,7 @@ mod tests {
             revisions: 0,
             branch: Some("heretic/task1".into()),
             base_branch: Some("main".into()),
+            fork_point: None,
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,

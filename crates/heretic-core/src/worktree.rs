@@ -33,8 +33,14 @@ pub struct Worktree {
     pub path: PathBuf,
     /// The branch the work lands on.
     pub branch: String,
-    /// The branch it was forked from.
+    /// The branch it was forked from, and would merge back into.
     pub base_branch: String,
+    /// The exact commit the work starts from. The base branch's remote may be
+    /// ahead of the local branch, so diffing against the branch name would
+    /// credit a run with commits it merely started on top of.
+    pub fork_point: String,
+    /// Anything about the starting point the user should know.
+    pub note: Option<String>,
 }
 
 /// What changed in a worktree.
@@ -53,12 +59,23 @@ impl ChangeSummary {
     }
 }
 
+/// Extra environment for git commands that talk to a remote.
+pub type GitEnv = [(String, String)];
+
 /// Run a git command in `dir` and return its stdout.
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_as(dir, args, &[]).await
+}
+
+async fn git_as(dir: &Path, args: &[&str], env: &GitEnv) -> Result<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
+        // Nobody is there to answer a prompt.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await?;
 
@@ -139,8 +156,64 @@ pub fn branch_name(task_id: &str, task_title: &str) -> String {
     }
 }
 
+/// How long to wait for a remote before working from what is on disk.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The newest revision of `base` to start work from, with a note when that is
+/// not simply the local branch at its remote's tip.
+///
+/// Only remote-tracking refs are updated. The user's branch and checkout are
+/// left exactly where they are.
+async fn latest_base(repo: &Path, base: &str, env: &GitEnv) -> (String, Option<String>) {
+    let local = base.to_string();
+    let key = |name: &str| format!("branch.{base}.{name}");
+    let (Ok(remote), Ok(merge_ref), Ok(upstream)) = (
+        git(repo, &["config", "--get", &key("remote")]).await,
+        git(repo, &["config", "--get", &key("merge")]).await,
+        git(
+            repo,
+            &["rev-parse", "--abbrev-ref", &format!("{base}@{{upstream}}")],
+        )
+        .await,
+    ) else {
+        // No upstream: the local branch is the only truth there is.
+        return (local, None);
+    };
+
+    let args = ["fetch", "--quiet", &remote, &merge_ref];
+    let problem = match tokio::time::timeout(FETCH_TIMEOUT, git_as(repo, &args, env)).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => error.to_string().lines().next().map(str::to_string),
+        Err(_) => Some("timed out".to_string()),
+    };
+    let stale = problem
+        .map(|why| format!("Could not fetch {upstream} ({why}); this may not be the latest code."));
+
+    if is_ancestor(repo, &upstream, base).await {
+        return (local, stale);
+    }
+    if is_ancestor(repo, base, &upstream).await {
+        let note =
+            stale.unwrap_or_else(|| format!("Starting from {upstream}, which is ahead of {base}."));
+        return (upstream, Some(note));
+    }
+    let diverged = format!(
+        "{base} and {upstream} have diverged; starting from {base}, without {upstream}'s newer commits."
+    );
+    (local, Some(stale.unwrap_or(diverged)))
+}
+
+async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    git(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
+        .await
+        .is_ok()
+}
+
 /// Create a worktree for a task, forked from `base_branch` (or the repository's
 /// current branch when `None`).
+///
+/// The base branch's remote is fetched first, so work starts from the latest
+/// code rather than from whenever the user last pulled.
 ///
 /// `root` is the directory worktrees are created under — kept outside the
 /// repository so agents never stumble into each other's checkouts.
@@ -150,6 +223,7 @@ pub async fn create_worktree(
     task_id: &str,
     task_title: &str,
     base_branch: Option<&str>,
+    env: &GitEnv,
 ) -> Result<Worktree> {
     ensure_repository(repo).await?;
 
@@ -157,6 +231,8 @@ pub async fn create_worktree(
         Some(branch) if !branch.trim().is_empty() => branch.trim().to_string(),
         _ => current_branch(repo).await?,
     };
+
+    let (start, note) = latest_base(repo, &base, env).await;
 
     let branch = branch_name(task_id, task_title);
     let path = root.join(task_id);
@@ -176,15 +252,112 @@ pub async fn create_worktree(
         // Resuming a task that already has a branch: check it out as-is.
         vec!["worktree", "add", &path_str, &branch]
     } else {
-        vec!["worktree", "add", "-b", &branch, &path_str, &base]
+        vec!["worktree", "add", "-b", &branch, &path_str, &start]
     };
     git(repo, &args).await?;
+
+    if existing_branch {
+        // A branch left by a run that committed nothing just moves up to date.
+        // One holding work refuses the fast-forward and is resumed as it was.
+        let _ = git(&path, &["merge", "--ff-only", &start]).await;
+    }
+    let fork_point = git(&path, &["merge-base", "HEAD", &start]).await?;
 
     Ok(Worktree {
         path,
         branch,
         base_branch: base,
+        fork_point,
+        note,
     })
+}
+
+/// Clone a repository into `dest` unless it is already there.
+///
+/// Cloned beside its destination and moved into place, so one interrupted
+/// halfway is never mistaken for a finished one.
+pub async fn ensure_clone(url: &str, dest: &Path, env: &GitEnv) -> Result<()> {
+    if dest.exists() {
+        return ensure_repository(dest).await;
+    }
+    let parent = dest.parent().unwrap_or(dest);
+    std::fs::create_dir_all(parent)?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let partial = parent.join(format!(".{name}.partial"));
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)?;
+    }
+    let target = partial.to_string_lossy();
+    git_as(parent, &["clone", "--quiet", url, &target], env).await?;
+    std::fs::rename(&partial, dest)?;
+    Ok(())
+}
+
+/// The top of the checkout containing `path`.
+pub async fn top_level(path: &Path) -> Result<PathBuf> {
+    ensure_repository(path).await?;
+    Ok(PathBuf::from(
+        git(path, &["rev-parse", "--show-toplevel"]).await?,
+    ))
+}
+
+/// The remote that points at `full_name` (`owner/name`) on GitHub, over HTTPS
+/// or SSH, including an SSH host alias such as `github-work`.
+pub async fn remote_for(repo: &Path, full_name: &str, web_url: &str) -> Option<String> {
+    let listing = git(repo, &["config", "--get-regexp", r"^remote\..*\.url$"])
+        .await
+        .ok()?;
+    listing.lines().find_map(|line| {
+        let (key, url) = line.split_once(' ')?;
+        let trimmed = url.trim_end_matches('/').trim_end_matches(".git");
+        let host = trimmed
+            .to_lowercase()
+            .strip_suffix(&full_name.to_lowercase())?
+            .to_string();
+        let separated = host.ends_with('/') || host.ends_with(':');
+        let is_github = host.contains("github") || host.starts_with(&web_url.to_lowercase());
+        (separated && is_github).then(|| {
+            key.trim_start_matches("remote.")
+                .trim_end_matches(".url")
+                .to_string()
+        })
+    })
+}
+
+/// Push a run's branch, ready for a pull request into `base`. Returns what
+/// `base` is called on the remote.
+///
+/// Refuses when the run was built on commits the remote does not have: the
+/// pull request would publish them along with the run's own work.
+pub async fn publish_branch(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    base: &str,
+    fork_point: Option<&str>,
+    env: &GitEnv,
+) -> Result<String> {
+    let remote_base = git(repo, &["config", "--get", &format!("branch.{base}.merge")])
+        .await
+        .ok()
+        .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_string))
+        .unwrap_or_else(|| base.to_string());
+    let tracking = format!("{remote}/{remote_base}");
+    let fork = match fork_point {
+        Some(fork) => fork.to_string(),
+        None => git(repo, &["merge-base", branch, base]).await?,
+    };
+    if !is_ancestor(repo, &fork, &tracking).await {
+        return Err(GitError::Command {
+            operation: "push".into(),
+            message: format!(
+                "this work was built on commits that are only in your local {base}, and a pull request would publish them; push {base} first"
+            ),
+        });
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git_as(repo, &["push", "--quiet", remote, &refspec], env).await?;
+    Ok(remote_base)
 }
 
 /// Remove a worktree directory and prune git's record of it. The branch is left
@@ -856,6 +1029,184 @@ mod tests {
         root
     }
 
+    /// A clone that is one commit behind its remote.
+    async fn stale_clone(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let origin = fixture_repo(&format!("{name}-origin")).await;
+        let clone = origin.with_extension("clone");
+        let root = origin.with_extension("worktrees");
+        let _ = std::fs::remove_dir_all(&clone);
+        let _ = std::fs::remove_dir_all(&root);
+        git(&origin, &["clone", "-q", ".", &clone.display().to_string()])
+            .await
+            .unwrap();
+        for (key, value) in [("user.email", "test@example.com"), ("user.name", "Test")] {
+            git(&clone, &["config", key, value]).await.unwrap();
+        }
+        std::fs::write(origin.join("upstream.txt"), "new\n").unwrap();
+        commit_all(&origin, "Someone else's fix").await.unwrap();
+        (origin, clone, root)
+    }
+
+    fn clean_up(paths: &[&PathBuf]) {
+        for path in paths {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn work_starts_from_the_remotes_latest_commit() {
+        let (origin, clone, root) = stale_clone("stale").await;
+        let before = git(&clone, &["rev-parse", "main"]).await.unwrap();
+
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+            .await
+            .unwrap();
+        assert!(tree.path.join("upstream.txt").exists());
+        assert!(tree.note.as_deref().unwrap().contains("origin/main"));
+        // The user's own branch did not move.
+        assert_eq!(git(&clone, &["rev-parse", "main"]).await.unwrap(), before);
+
+        // Someone else's commit is not this run's work.
+        assert!(summarise_changes(&tree.path, &tree.fork_point)
+            .await
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(tree.path.join("mine.txt"), "x\n").unwrap();
+        commit_all(&tree.path, "Mine").await.unwrap();
+        merge_branch(&clone, &tree.branch, &tree.base_branch)
+            .await
+            .unwrap();
+        let scope = DiffScope::branch(&clone, &tree.fork_point, &tree.branch);
+        let files = changed_files(&scope).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "mine.txt");
+        assert_eq!(commits(&scope, 10).await.unwrap().len(), 1);
+        clean_up(&[&origin, &clone, &root]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_updates_an_empty_branch_but_keeps_one_with_work() {
+        let (origin, clone, root) = stale_clone("retry").await;
+        let empty = branch_name("a", "Empty");
+        let worked = branch_name("b", "Worked");
+        git(&clone, &["branch", &empty]).await.unwrap();
+        git(&clone, &["checkout", "-q", "-b", &worked])
+            .await
+            .unwrap();
+        std::fs::write(clone.join("half.txt"), "half\n").unwrap();
+        commit_all(&clone, "Half done").await.unwrap();
+        git(&clone, &["checkout", "-q", "main"]).await.unwrap();
+
+        let a = create_worktree(&clone, &root, "a", "Empty", None, &[])
+            .await
+            .unwrap();
+        assert!(a.path.join("upstream.txt").exists());
+
+        let b = create_worktree(&clone, &root, "b", "Worked", None, &[])
+            .await
+            .unwrap();
+        assert!(b.path.join("half.txt").exists());
+        let changes = summarise_changes(&b.path, &b.fork_point).await.unwrap();
+        assert_eq!(changes.files, ["half.txt"]);
+        clean_up(&[&origin, &clone, &root]);
+    }
+
+    #[tokio::test]
+    async fn a_clone_is_made_once_and_survives_an_interrupted_attempt() {
+        let origin = fixture_repo("ensure").await;
+        let root = origin.with_extension("clones");
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("acme/thing");
+        std::fs::create_dir_all(root.join("acme/.thing.partial/junk")).unwrap();
+
+        let url = origin.display().to_string();
+        ensure_clone(&url, &dest, &[]).await.unwrap();
+        assert!(dest.join("README.md").exists());
+        std::fs::write(dest.join("marker"), "").unwrap();
+        ensure_clone(&url, &dest, &[]).await.unwrap();
+        assert!(dest.join("marker").exists());
+
+        let missing = root.join("acme/missing");
+        assert!(ensure_clone("/nowhere/at/all", &missing, &[])
+            .await
+            .is_err());
+        assert!(!missing.exists());
+        clean_up(&[&origin, &root]);
+    }
+
+    #[tokio::test]
+    async fn a_run_is_published_without_the_users_unpushed_commits() {
+        let (origin, clone, root) = stale_clone("publish").await;
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+            .await
+            .unwrap();
+        std::fs::write(tree.path.join("mine.txt"), "x\n").unwrap();
+        commit_all(&tree.path, "Mine").await.unwrap();
+        let base = publish_branch(
+            &clone,
+            "origin",
+            &tree.branch,
+            "main",
+            Some(&tree.fork_point),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(base, "main");
+        assert!(has_revision(&origin, &tree.branch).await);
+
+        // A run that started from something only this machine has.
+        git(&clone, &["merge", "-q", "origin/main"]).await.unwrap();
+        std::fs::write(clone.join("private.txt"), "wip\n").unwrap();
+        commit_all(&clone, "Not pushed").await.unwrap();
+        let tree = create_worktree(&clone, &root, "u", "Fix", None, &[])
+            .await
+            .unwrap();
+        let refused = publish_branch(
+            &clone,
+            "origin",
+            &tree.branch,
+            "main",
+            Some(&tree.fork_point),
+            &[],
+        )
+        .await;
+        assert!(refused.unwrap_err().to_string().contains("push main first"));
+        assert!(!has_revision(&origin, &tree.branch).await);
+        clean_up(&[&origin, &clone, &root]);
+    }
+
+    #[tokio::test]
+    async fn a_remote_is_recognised_however_it_is_written() {
+        let repo = fixture_repo("remotes").await;
+        let web = "https://github.com";
+        for (name, url) in [
+            ("fork", "https://github.com/me/thing.git"),
+            ("near", "https://github.com/notacme/thing"),
+            ("work", "git@github-work:Acme/Thing.git"),
+            ("mirror", "https://gitlab.com/acme/other.git"),
+        ] {
+            git(&repo, &["remote", "add", name, url]).await.unwrap();
+        }
+        let find = |full| remote_for(&repo, full, web);
+        assert_eq!(find("acme/thing").await.as_deref(), Some("work"));
+        assert_eq!(find("me/thing").await.as_deref(), Some("fork"));
+        assert_eq!(find("acme/other").await, None);
+        clean_up(&[&repo]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_remote_warns_and_works_from_disk() {
+        let (origin, clone, root) = stale_clone("offline").await;
+        std::fs::remove_dir_all(&origin).unwrap();
+        let tree = create_worktree(&clone, &root, "t", "Fix", None, &[])
+            .await
+            .unwrap();
+        assert!(tree.note.unwrap().contains("Could not fetch"));
+        clean_up(&[&clone, &root]);
+    }
+
     #[test]
     fn slugs_are_branch_safe() {
         assert_eq!(
@@ -881,7 +1232,7 @@ mod tests {
         let repo = fixture_repo("create").await;
         let root = repo.join("..").join("heretic-worktrees-create");
 
-        let worktree = create_worktree(&repo, &root, "task1", "Add a feature", None)
+        let worktree = create_worktree(&repo, &root, "task1", "Add a feature", None, &[])
             .await
             .unwrap();
 
@@ -903,7 +1254,7 @@ mod tests {
     async fn changes_are_summarised_including_untracked_files() {
         let repo = fixture_repo("summary").await;
         let root = repo.join("..").join("heretic-worktrees-summary");
-        let worktree = create_worktree(&repo, &root, "task2", "Work", None)
+        let worktree = create_worktree(&repo, &root, "task2", "Work", None, &[])
             .await
             .unwrap();
 
@@ -925,7 +1276,7 @@ mod tests {
     async fn an_untouched_worktree_reports_no_changes() {
         let repo = fixture_repo("clean").await;
         let root = repo.join("..").join("heretic-worktrees-clean");
-        let worktree = create_worktree(&repo, &root, "task3", "Nothing", None)
+        let worktree = create_worktree(&repo, &root, "task3", "Nothing", None, &[])
             .await
             .unwrap();
 
@@ -942,7 +1293,7 @@ mod tests {
     async fn work_can_be_committed_and_merged_back() {
         let repo = fixture_repo("merge").await;
         let root = repo.join("..").join("heretic-worktrees-merge");
-        let worktree = create_worktree(&repo, &root, "task4", "Add file", None)
+        let worktree = create_worktree(&repo, &root, "task4", "Add file", None, &[])
             .await
             .unwrap();
 
@@ -961,7 +1312,7 @@ mod tests {
     async fn a_dirty_main_checkout_refuses_the_merge() {
         let repo = fixture_repo("dirty").await;
         let root = repo.join("..").join("heretic-worktrees-dirty");
-        let worktree = create_worktree(&repo, &root, "task5", "Add file", None)
+        let worktree = create_worktree(&repo, &root, "task5", "Add file", None, &[])
             .await
             .unwrap();
         std::fs::write(worktree.path.join("feature.txt"), "shipped\n").unwrap();
@@ -981,7 +1332,7 @@ mod tests {
     async fn discarded_work_removes_both_the_worktree_and_the_branch() {
         let repo = fixture_repo("discard").await;
         let root = repo.join("..").join("heretic-worktrees-discard");
-        let worktree = create_worktree(&repo, &root, "task7", "Throwaway", None)
+        let worktree = create_worktree(&repo, &root, "task7", "Throwaway", None, &[])
             .await
             .unwrap();
 
@@ -1010,7 +1361,7 @@ mod tests {
         // discarding exists for.
         let repo = fixture_repo("unmerged").await;
         let root = repo.join("..").join("heretic-worktrees-unmerged");
-        let worktree = create_worktree(&repo, &root, "task8", "Rejected", None)
+        let worktree = create_worktree(&repo, &root, "task8", "Rejected", None, &[])
             .await
             .unwrap();
 
@@ -1031,7 +1382,7 @@ mod tests {
     async fn merged_work_is_recognised_as_landed() {
         let repo = fixture_repo("landed").await;
         let root = repo.join("..").join("heretic-worktrees-landed");
-        let worktree = create_worktree(&repo, &root, "task9", "Landing", None)
+        let worktree = create_worktree(&repo, &root, "task9", "Landing", None, &[])
             .await
             .unwrap();
 
@@ -1051,7 +1402,7 @@ mod tests {
     async fn changed_files_report_status_and_counts() {
         let repo = fixture_repo("files").await;
         let root = repo.join("..").join("heretic-worktrees-files");
-        let worktree = create_worktree(&repo, &root, "task10", "Touch things", None)
+        let worktree = create_worktree(&repo, &root, "task10", "Touch things", None, &[])
             .await
             .unwrap();
 
@@ -1090,7 +1441,7 @@ mod tests {
     async fn a_rename_keeps_the_path_it_came_from() {
         let repo = fixture_repo("rename").await;
         let root = repo.join("..").join("heretic-worktrees-rename");
-        let worktree = create_worktree(&repo, &root, "task11", "Move a file", None)
+        let worktree = create_worktree(&repo, &root, "task11", "Move a file", None, &[])
             .await
             .unwrap();
 
@@ -1114,7 +1465,7 @@ mod tests {
     async fn history_is_readable_before_and_after_a_merge() {
         let repo = fixture_repo("history").await;
         let root = repo.join("..").join("heretic-worktrees-history");
-        let worktree = create_worktree(&repo, &root, "task12", "Two commits", None)
+        let worktree = create_worktree(&repo, &root, "task12", "Two commits", None, &[])
             .await
             .unwrap();
 
@@ -1178,7 +1529,7 @@ mod tests {
     async fn a_diff_is_produced_for_the_reviewer() {
         let repo = fixture_repo("diff").await;
         let root = repo.join("..").join("heretic-worktrees-diff");
-        let worktree = create_worktree(&repo, &root, "task6", "Change", None)
+        let worktree = create_worktree(&repo, &root, "task6", "Change", None, &[])
             .await
             .unwrap();
 

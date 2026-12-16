@@ -60,7 +60,8 @@ are starting today, start with Heretic.
   changes sends the work back to the implementer with its notes attached.
 - **Keeps agents out of each other's way.** Each task gets its own
   `git worktree` on its own branch, so several can run at once without
-  colliding.
+  colliding. The base branch's remote is fetched first, so work starts from the
+  latest code without moving your own checkout.
 - **Shows you the work, not just the transcript.** Beside the run's feed sits
   the diff it produced — every file with its own patch, and the commits it put
   on its branch — read straight from git, so you can decide whether to merge
