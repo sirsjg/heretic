@@ -8,6 +8,7 @@ use super::types::{
 };
 use crate::config::{Integration, Isolation, ModelProfile, ProjectBinding, Role, Settings};
 use crate::flux::{FluxClient, FluxError};
+use crate::github::GitHubClient;
 use crate::history::RunHistory;
 use crate::linear::LinearClient;
 use crate::model::{SourceKind, Task};
@@ -23,6 +24,44 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, RwLock};
+
+/// Split `#12 — Title` as the GitHub source writes it.
+fn split_issue_title(task_title: &str) -> (Option<&str>, &str) {
+    match task_title.split_once(" — ") {
+        Some((number, title)) if number.starts_with('#') => (Some(number), title),
+        _ => (None, task_title),
+    }
+}
+
+/// Mentions the issue without a closing keyword: whether merging finishes the
+/// ticket is for its owner to say.
+fn pull_request_body(number: Option<&str>, run: &RunRecord) -> String {
+    let mut body = String::new();
+    if let Some(number) = number {
+        body.push_str(&format!("For {number}.\n\n"));
+    }
+    let said = run.feed.iter().rev().find_map(|item| match &item.event {
+        AgentEvent::Result {
+            text: Some(text),
+            is_error: false,
+            ..
+        } if item.role == Some(Role::Implementer) => Some(text.trim()),
+        _ => None,
+    });
+    if let Some(said) = said.filter(|said| !said.is_empty()) {
+        let said: String = said.chars().take(50_000).collect();
+        body.push_str(&format!("{}\n\n", crate::github::without_mentions(&said)));
+    }
+    let reviewed = match run.status {
+        RunStatus::Succeeded => "",
+        _ => " The run did not finish cleanly, so check it with extra care.",
+    };
+    body.push_str(&format!(
+        "---\n<sub>Written by an AI agent through Heretic ({}).{reviewed}</sub>\n",
+        run.agent.as_deref().unwrap_or("unknown agent")
+    ));
+    body
+}
 
 impl From<worktree::GitError> for BoardError {
     fn from(error: worktree::GitError) -> Self {
@@ -137,6 +176,9 @@ pub enum EngineError {
 
     #[error("this run's work is no longer on disk")]
     WorkGone,
+
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Settle a run that was still in flight when Heretic last closed.
@@ -187,6 +229,9 @@ pub struct Engine {
     answers: Arc<RwLock<HashMap<String, mpsc::Sender<String>>>>,
     events: broadcast::Sender<EngineEvent>,
     history: RunHistory,
+    /// One lock per checkout, so two runs starting together do not both clone
+    /// it or fetch into it at once.
+    checkouts: tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Engine {
@@ -215,6 +260,7 @@ impl Engine {
             answers: Arc::new(RwLock::new(HashMap::new())),
             events,
             history,
+            checkouts: Default::default(),
         }
     }
 
@@ -247,6 +293,7 @@ impl Engine {
                 let config = settings.linear.clone().unwrap_or_default();
                 Ok(Arc::new(LinearClient::new(config)?))
             }
+            SourceKind::GitHub => Ok(Arc::new(GitHubClient::new(settings.github.clone())?)),
         }
     }
 
@@ -353,8 +400,7 @@ impl Engine {
 
         let settings = self.settings.read().await.clone();
         let binding = settings
-            .binding(project_id)
-            .cloned()
+            .working_binding(project_id)
             .ok_or_else(|| EngineError::NotBound(project_id.to_string()))?;
 
         let source = Self::source_for(&settings, binding.source)?;
@@ -378,6 +424,23 @@ impl Engine {
         }
         if !profiles.contains_key(&Role::Implementer) {
             return Err(EngineError::NoProfile("Implementer"));
+        }
+
+        // Give agents the account this repository is worked as, not whichever
+        // one the GitHub CLI happens to have active.
+        let github = match binding.source {
+            SourceKind::GitHub => Some(GitHubClient::new(settings.github.clone())?),
+            _ => None,
+        };
+        if let Some(github) = &github {
+            if let Some(token) = github.agent_token(project_id).await? {
+                for profile in profiles.values_mut() {
+                    profile
+                        .env
+                        .entry("GH_TOKEN".into())
+                        .or_insert_with(|| token.clone());
+                }
+            }
         }
 
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -406,6 +469,9 @@ impl Engine {
             branch: None,
             base_branch: None,
             fork_point: None,
+            repo_path: None,
+            managed_clone: false,
+            pr_url: None,
             worktree_path: None,
             question: None,
             landing: Landing::Nothing,
@@ -445,6 +511,7 @@ impl Engine {
                     binding,
                     config,
                     source,
+                    github,
                     cancel,
                     answer_rx,
                 )
@@ -463,16 +530,26 @@ impl Engine {
         binding: ProjectBinding,
         config: RunConfig,
         source: Arc<dyn TaskSource>,
+        github: Option<GitHubClient>,
         cancel: CancelToken,
         answers: mpsc::Receiver<String>,
     ) {
         let task_id = context.task.id.clone();
 
         // --- Workspace ---
-        let workspace = match self
-            .prepare_workspace(&run_id, &binding, &context.task)
-            .await
-        {
+        // A first run may be cloning for minutes, so it can be stopped here too.
+        let prepared = tokio::select! {
+            prepared = self.prepare_workspace(&run_id, &binding, &context.task, github.as_ref()) => prepared,
+            _ = cancel.cancelled() => {
+                self.conclude(&run_id, RunResult::Cancelled, 0, ChangeSummary::default())
+                    .await;
+                let _ = source
+                    .set_blocked_reason(&task_id, Some("Heretic: stopped by request"))
+                    .await;
+                return;
+            }
+        };
+        let workspace = match prepared {
             Ok(workspace) => workspace,
             Err(error) => {
                 self.conclude(
@@ -503,6 +580,8 @@ impl Engine {
                 .is_some()
                 .then(|| workspace.diff_base.clone());
             run.worktree_path = Some(workspace.path.display().to_string());
+            run.repo_path = Some(workspace.repo_path.display().to_string());
+            run.managed_clone = binding.folder().is_none();
         })
         .await;
 
@@ -540,10 +619,10 @@ impl Engine {
         // Tidy up the worktree once the work has been merged; otherwise leave it
         // so the user can inspect what happened.
         let merged = outcome.result.succeeded()
-            && binding.integration == Integration::Merge
+            && workspace.integration == Integration::Merge
             && workspace.branch.is_some();
         if merged {
-            let _ = worktree::remove_worktree(&binding.repo_path, &workspace.path).await;
+            let _ = worktree::remove_worktree(&workspace.repo_path, &workspace.path).await;
         }
 
         let landing = if merged {
@@ -565,22 +644,48 @@ impl Engine {
         run_id: &str,
         binding: &ProjectBinding,
         task: &Task,
+        github: Option<&GitHubClient>,
     ) -> Result<GitWorkspace, EngineError> {
-        if !worktree::is_repository(&binding.repo_path).await {
+        let repo_path = match (binding.folder(), github) {
+            (Some(folder), _) => folder.to_path_buf(),
+            (None, Some(_)) => paths::clone_dir(&binding.project_id),
+            (None, None) => return Err(EngineError::NotBound(binding.project_id.clone())),
+        };
+        let lock = {
+            let mut checkouts = self.checkouts.lock().await;
+            Arc::clone(checkouts.entry(repo_path.clone()).or_default())
+        };
+        let _held = lock.lock().await;
+
+        let env = match github {
+            Some(github) => github.git_env(&binding.project_id).await?,
+            None => Vec::new(),
+        };
+        let managed = binding.folder().is_none();
+        if let (true, Some(github)) = (managed, github) {
+            if !repo_path.exists() {
+                self.prepare_note(run_id, format!("Cloning {}", binding.project_id))
+                    .await;
+            }
+            let url = github.clone_url(&binding.project_id)?;
+            worktree::ensure_clone(&url, &repo_path, &env).await?;
+        }
+
+        if !worktree::is_repository(&repo_path).await {
             return Err(EngineError::Git(worktree::GitError::NotARepository {
-                path: binding.repo_path.display().to_string(),
+                path: repo_path.display().to_string(),
             }));
         }
 
         let base_branch = match binding.base_branch.clone() {
             Some(branch) if !branch.trim().is_empty() => branch,
-            _ => worktree::current_branch(&binding.repo_path).await?,
+            _ => worktree::current_branch(&repo_path).await?,
         };
 
-        match binding.isolation {
+        match binding.effective_isolation() {
             Isolation::InPlace => Ok(GitWorkspace {
-                path: binding.repo_path.clone(),
-                repo_path: binding.repo_path.clone(),
+                path: repo_path.clone(),
+                repo_path,
                 diff_base: base_branch.clone(),
                 base_branch,
                 branch: None,
@@ -595,34 +700,43 @@ impl Engine {
                     fork_point,
                     note,
                 } = worktree::create_worktree(
-                    &binding.repo_path,
+                    &repo_path,
                     &root,
                     &task.id,
                     &task.title,
                     Some(&base_branch),
-                    &[],
+                    &env,
                 )
                 .await?;
 
                 if let Some(text) = note {
-                    let item = RunFeedItem {
-                        stage: RunStage::Preparing,
-                        role: None,
-                        event: AgentEvent::Raw { text },
-                    };
-                    self.push_feed(run_id, item).await;
+                    self.prepare_note(run_id, text).await;
                 }
 
                 Ok(GitWorkspace {
                     path,
-                    repo_path: binding.repo_path.clone(),
+                    repo_path,
                     base_branch,
                     diff_base: fork_point,
                     branch: Some(branch),
-                    integration: binding.integration,
+                    // Merging into a clone nobody looks at would only hide it.
+                    integration: if managed {
+                        Integration::Leave
+                    } else {
+                        binding.integration
+                    },
                 })
             }
         }
+    }
+
+    async fn prepare_note(&self, run_id: &str, text: String) {
+        let item = RunFeedItem {
+            stage: RunStage::Preparing,
+            role: None,
+            event: AgentEvent::Raw { text },
+        };
+        self.push_feed(run_id, item).await;
     }
 
     async fn apply_progress(&self, run_id: &str, progress: RunProgress) {
@@ -797,16 +911,21 @@ impl Engine {
     /// This is what a project set to leave branches alone needs afterwards:
     /// the work is committed but nothing has decided its fate.
     pub async fn integrate_run(&self, run_id: &str) -> Result<(), EngineError> {
-        let (run, binding) = self.run_with_binding(run_id).await?;
+        let (run, _, repo) = self.run_with_binding(run_id).await?;
+        if run.managed_clone {
+            return Err(EngineError::Refused(
+                "This project has no folder to merge into; open a pull request instead.".into(),
+            ));
+        }
 
         let (Some(branch), Some(base)) = (run.branch.as_deref(), run.base_branch.as_deref()) else {
             return Err(EngineError::NothingToLand);
         };
 
-        worktree::merge_branch(&binding.repo_path, branch, base).await?;
+        worktree::merge_branch(&repo, branch, base).await?;
 
         if let Some(path) = run.worktree_path.as_deref() {
-            let _ = worktree::remove_worktree(&binding.repo_path, std::path::Path::new(path)).await;
+            let _ = worktree::remove_worktree(&repo, std::path::Path::new(path)).await;
         }
 
         self.update(run_id, |run| run.landing = Landing::Merged)
@@ -814,18 +933,82 @@ impl Engine {
         Ok(())
     }
 
+    /// Push a finished run's branch and open a pull request for it, returning
+    /// the pull request's address.
+    pub async fn open_pull_request(&self, run_id: &str) -> Result<String, EngineError> {
+        let (run, binding, repo) = self.run_with_binding(run_id).await?;
+        if let Some(url) = run.pr_url {
+            return Ok(url);
+        }
+        let (Landing::OnBranch, Some(branch), Some(base)) = (
+            run.landing,
+            run.branch.as_deref(),
+            run.base_branch.as_deref(),
+        ) else {
+            return Err(EngineError::NothingToLand);
+        };
+        if binding.source != SourceKind::GitHub {
+            return Err(EngineError::Refused(
+                "Only GitHub projects can open a pull request.".into(),
+            ));
+        }
+
+        let github = GitHubClient::new(self.settings.read().await.github.clone())?;
+        let remote = github
+            .remote_in(&repo, &run.project_id)
+            .await?
+            .ok_or_else(|| {
+                EngineError::Refused(format!(
+                    "No remote in {} points at {}.",
+                    repo.display(),
+                    run.project_id
+                ))
+            })?;
+        let env = github.git_env(&run.project_id).await?;
+
+        let (number, title) = split_issue_title(&run.task_title);
+        let checkout = run.worktree_path.as_deref().map(Path::new);
+        if let Some(path) = checkout.filter(|path| path.is_dir()) {
+            // A run that needed attention may have stopped before committing.
+            worktree::commit_all(path, title).await?;
+        }
+        let base = worktree::publish_branch(
+            &repo,
+            &remote,
+            branch,
+            base,
+            run.fork_point.as_deref(),
+            &env,
+        )
+        .await?;
+        let body = pull_request_body(number, &run);
+        let url = github
+            .open_pull_request(&run.project_id, branch, &base, title, &body)
+            .await?;
+
+        if let Some(path) = checkout {
+            let _ = worktree::remove_worktree(&repo, path).await;
+        }
+        self.update(run_id, |run| {
+            run.landing = Landing::PullRequest;
+            run.pr_url = Some(url.clone());
+        })
+        .await;
+        Ok(url)
+    }
+
     /// Throw a run's work away: remove its worktree and delete its branch.
     pub async fn discard_run_work(&self, run_id: &str) -> Result<(), EngineError> {
-        let (run, binding) = self.run_with_binding(run_id).await?;
+        let (run, _, repo) = self.run_with_binding(run_id).await?;
         let Some(branch) = run.branch.as_deref() else {
             return Err(EngineError::NothingToLand);
         };
 
         // The worktree has the branch checked out, so it has to go first.
         if let Some(path) = run.worktree_path.as_deref() {
-            worktree::remove_worktree(&binding.repo_path, std::path::Path::new(path)).await?;
+            worktree::remove_worktree(&repo, std::path::Path::new(path)).await?;
         }
-        worktree::delete_branch(&binding.repo_path, branch).await?;
+        worktree::delete_branch(&repo, branch).await?;
 
         self.update(run_id, |run| run.landing = Landing::Discarded)
             .await;
@@ -865,7 +1048,7 @@ impl Engine {
     /// branch is still in the project's own checkout, and reading from there
     /// keeps a finished run's diff and history browsable rather than blank.
     async fn run_scope(&self, run_id: &str) -> Result<worktree::DiffScope, EngineError> {
-        let (run, binding) = self.run_with_binding(run_id).await?;
+        let (run, binding, repo) = self.run_with_binding(run_id).await?;
 
         if run.landing == Landing::Discarded {
             return Err(EngineError::WorkGone);
@@ -886,12 +1069,12 @@ impl Engine {
         }
 
         match run.branch.as_deref() {
-            Some(branch) if worktree::has_revision(&binding.repo_path, branch).await => {
-                Ok(worktree::DiffScope::branch(binding.repo_path, base, branch))
+            Some(branch) if worktree::has_revision(&repo, branch).await => {
+                Ok(worktree::DiffScope::branch(repo, base, branch))
             }
             // An in-place run has no branch of its own: it worked in the
             // project's checkout, and that is where its changes still are.
-            None => Ok(worktree::DiffScope::working_tree(binding.repo_path, base)),
+            None => Ok(worktree::DiffScope::working_tree(repo, base)),
             Some(_) => Err(EngineError::WorkGone),
         }
     }
@@ -899,7 +1082,7 @@ impl Engine {
     async fn run_with_binding(
         &self,
         run_id: &str,
-    ) -> Result<(RunRecord, ProjectBinding), EngineError> {
+    ) -> Result<(RunRecord, ProjectBinding, PathBuf), EngineError> {
         let run = self
             .run(run_id)
             .await
@@ -908,10 +1091,14 @@ impl Engine {
             .settings
             .read()
             .await
-            .binding(&run.project_id)
-            .cloned()
+            .working_binding(&run.project_id)
             .ok_or_else(|| EngineError::NotBound(run.project_id.clone()))?;
-        Ok((run, binding))
+        let repo = match (&run.repo_path, binding.folder()) {
+            (Some(path), _) => PathBuf::from(path),
+            (None, Some(folder)) => folder.to_path_buf(),
+            (None, None) => return Err(EngineError::WorkGone),
+        };
+        Ok((run, binding, repo))
     }
 
     /// Look at every auto-enabled project and start whatever work is ready,
@@ -1051,6 +1238,9 @@ mod tests {
             branch: Some("heretic/task1".into()),
             base_branch: Some("main".into()),
             fork_point: None,
+            repo_path: None,
+            managed_clone: false,
+            pr_url: None,
             worktree_path: Some("/tmp/worktree".into()),
             question: None,
             landing: Landing::Nothing,
@@ -1059,6 +1249,31 @@ mod tests {
             stats: Vec::new(),
             feed: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_pull_request_names_its_ticket_without_closing_it() {
+        let mut run = a_run_in_flight("run-1");
+        run.status = RunStatus::NeedsAttention;
+        run.feed.push(RunFeedItem {
+            stage: RunStage::Implementing,
+            role: Some(Role::Implementer),
+            event: AgentEvent::Result {
+                text: Some("Fixed it, thanks @jo".into()),
+                is_error: false,
+                duration_ms: None,
+                cost_usd: None,
+                usage: None,
+                model_usage: Vec::new(),
+            },
+        });
+        let (number, title) = split_issue_title("#12 — Fix — the thing");
+        assert_eq!(title, "Fix — the thing");
+        let body = pull_request_body(number, &run);
+        assert!(body.starts_with("For #12.\n\nFixed it"));
+        assert!(!body.contains("@jo"));
+        assert!(body.contains("did not finish cleanly"));
+        assert_eq!(split_issue_title("Plain — title").0, None);
     }
 
     #[tokio::test]

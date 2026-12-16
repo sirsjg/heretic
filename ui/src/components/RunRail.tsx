@@ -37,6 +37,7 @@ function standing(run: RunRecord): { text: string; tone: string } {
     return { text: "Needs attention", tone: "var(--warn)" };
 
   const landed: Record<Landing, { text: string; tone: string }> = {
+    pull_request: { text: "PR open", tone: "var(--success)" },
     on_branch: { text: "Ready to merge", tone: "var(--success)" },
     merged: { text: "Merged", tone: "var(--text-muted)" },
     discarded: { text: "Discarded", tone: "var(--text-faint)" },

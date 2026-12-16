@@ -7,11 +7,12 @@
 use crate::state::AppState;
 use heretic_core::config::{ProjectBinding, Settings};
 use heretic_core::detect::{self, CliStatus, HostProbe, ModelHost};
+use heretic_core::github::{self, Repository};
 use heretic_core::model::{Epic, Project, SourceKind, Task};
 use heretic_core::orchestrator::RunRecord;
 use heretic_core::selection::BoardSnapshot;
-use heretic_core::worktree::{Commit, FileChange};
-use heretic_core::{Engine, FluxClient, LinearClient, TaskSource};
+use heretic_core::worktree::{self, Commit, FileChange};
+use heretic_core::{Engine, FluxClient, GitHubClient, LinearClient, TaskSource};
 use serde::Serialize;
 use std::collections::HashSet;
 use tauri::{Manager, State};
@@ -188,9 +189,13 @@ pub async fn list_projects(state: State<'_, AppState>) -> Response<Vec<Project>>
         Err(error) => failures.push(error),
     }
 
-    if settings.linear_enabled() {
-        match Engine::source_for(&settings, SourceKind::Linear) {
-            Ok(linear) => match linear.list_projects().await {
+    let others = [
+        (settings.linear_enabled(), SourceKind::Linear),
+        (settings.github_enabled(), SourceKind::GitHub),
+    ];
+    for (_, kind) in others.into_iter().filter(|(enabled, _)| *enabled) {
+        match Engine::source_for(&settings, kind) {
+            Ok(source) => match source.list_projects().await {
                 Ok(mut listed) => projects.append(&mut listed),
                 Err(error) => failures.push(error.to_string()),
             },
@@ -252,7 +257,7 @@ pub async fn get_board(
 /// Flip an epic's Auto switch.
 ///
 /// On Flux this writes to the server, so the change is visible on the board
-/// and to anything else watching it. Linear has no such field, so the flag is
+/// and to anything else watching it. Linear and GitHub have no such field, so the flag is
 /// Heretic's own, kept in settings alongside the connection.
 #[tauri::command]
 pub async fn set_epic_auto(
@@ -268,15 +273,22 @@ pub async fn set_epic_auto(
             .await
             .map(|_| ())
             .map_err(|error| error.to_string()),
-        SourceKind::Linear => {
+        kind @ (SourceKind::Linear | SourceKind::GitHub) => {
             let mut settings = state.engine.settings().await;
-            let linear = settings.linear.get_or_insert_with(Default::default);
-            if auto {
-                if !linear.auto_epics.contains(&epic_id) {
-                    linear.auto_epics.push(epic_id);
-                }
+            let auto_epics = if kind == SourceKind::Linear {
+                &mut settings
+                    .linear
+                    .get_or_insert_with(Default::default)
+                    .auto_epics
             } else {
-                linear.auto_epics.retain(|id| id != &epic_id);
+                &mut settings
+                    .github_for(&epic_id)
+                    .ok_or("That GitHub owner is no longer connected.")?
+                    .auto_epics
+            };
+            auto_epics.retain(|id| id != &epic_id);
+            if auto {
+                auto_epics.push(epic_id);
             }
             state
                 .store
@@ -332,6 +344,140 @@ pub async fn test_linear_connection(state: State<'_, AppState>) -> Response<Conn
             warnings: Vec::new(),
         }),
     }
+}
+
+/// How one GitHub connection is doing.
+#[derive(Serialize)]
+pub struct GitHubStatus {
+    owner: String,
+    /// Open issues assigned to the account, when it could be asked.
+    issues: Option<usize>,
+    error: Option<String>,
+}
+
+/// Exercise every GitHub connection by reading what it is there to read.
+#[tauri::command]
+pub async fn test_github_connections(state: State<'_, AppState>) -> Response<Vec<GitHubStatus>> {
+    let settings = state.engine.settings().await;
+    if !settings.github_enabled() {
+        return Ok(Vec::new());
+    }
+    let client = GitHubClient::new(settings.github).map_err(|error| error.to_string())?;
+    Ok(client
+        .check()
+        .await
+        .into_iter()
+        .map(|(owner, result)| GitHubStatus {
+            owner,
+            issues: result.as_ref().ok().copied(),
+            error: result.err().map(|error| error.to_string()),
+        })
+        .collect())
+}
+
+/// The accounts the GitHub CLI can act as, the active one first.
+#[tauri::command]
+pub async fn github_accounts() -> Response<Vec<String>> {
+    Ok(github::cli_accounts().await)
+}
+
+/// Repositories that could be added as projects.
+#[derive(Serialize)]
+pub struct RepositoryList {
+    repositories: Vec<Repository>,
+    /// Why any connection could not be listed.
+    problems: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn list_github_repositories(state: State<'_, AppState>) -> Response<RepositoryList> {
+    let settings = state.engine.settings().await;
+    let client = GitHubClient::new(settings.github).map_err(|error| error.to_string())?;
+    let (repositories, problems) = client.repositories().await;
+    Ok(RepositoryList {
+        repositories,
+        problems,
+    })
+}
+
+/// Put a repository in the sidebar. Returns its project id.
+#[tauri::command]
+pub async fn add_github_project(state: State<'_, AppState>, full_name: String) -> Response<String> {
+    let client = GitHubClient::new(state.engine.settings().await.github)
+        .map_err(|error| error.to_string())?;
+    let id = client
+        .repository(full_name.trim())
+        .await
+        .map_err(|error| format!("Could not add {}: {error}", full_name.trim()))?
+        .full_name;
+
+    // Read again: looking the repository up took a round trip.
+    let mut settings = state.engine.settings().await;
+    settings
+        .github_for(&id)
+        .ok_or("That GitHub owner is no longer connected.")?
+        .add_repo(&id);
+    persist(&state, settings).await?;
+    Ok(id)
+}
+
+/// Take a repository out of the sidebar, even if it has issues waiting.
+#[tauri::command]
+pub async fn remove_github_project(state: State<'_, AppState>, project_id: String) -> Response<()> {
+    let mut settings = state.engine.settings().await;
+    settings
+        .github_for(&project_id)
+        .ok_or("That GitHub owner is no longer connected.")?
+        .remove_repo(&project_id);
+    persist(&state, settings).await
+}
+
+async fn persist(state: &State<'_, AppState>, settings: Settings) -> Response<()> {
+    state
+        .store
+        .save(&settings)
+        .map_err(|error| error.to_string())?;
+    state.engine.set_settings(settings).await;
+    Ok(())
+}
+
+/// Check a chosen folder before it is saved, and return the checkout's top.
+///
+/// A folder that merely contains repositories, or a clone of the wrong one, is
+/// otherwise only discovered when a run fails.
+#[tauri::command]
+pub async fn check_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+) -> Response<String> {
+    let top = worktree::top_level(std::path::Path::new(&path))
+        .await
+        .map_err(|_| {
+            format!("{path} is not a git repository. Choose the repository's own folder.")
+        })?;
+    let mut settings = state.engine.settings().await;
+    if settings.github_for(&project_id).is_some() {
+        let client = GitHubClient::new(settings.github).map_err(|error| error.to_string())?;
+        let remote = client
+            .remote_in(&top, &project_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if remote.is_none() {
+            return Err(format!("{} is not a clone of {project_id}.", top.display()));
+        }
+    }
+    Ok(top.display().to_string())
+}
+
+/// Push a finished run's branch and open a pull request for it.
+#[tauri::command]
+pub async fn open_pull_request(state: State<'_, AppState>, run_id: String) -> Response<String> {
+    state
+        .engine
+        .open_pull_request(&run_id)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

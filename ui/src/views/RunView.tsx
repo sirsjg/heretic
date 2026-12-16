@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useStore } from "../lib/store";
+import { bindingFor, useStore } from "../lib/store";
 import type {
   AgentEvent,
   RunFeedItem,
@@ -68,6 +68,7 @@ export function RunView() {
     stopRun,
     dismissRun,
     integrateRun,
+    openPullRequest,
     discardRunWork,
     answerQuestion,
   } = useStore();
@@ -144,6 +145,7 @@ export function RunView() {
           run={run}
           onReview={() => openTab("changes")}
           onIntegrate={() => void integrateRun(run.id)}
+          onOpenPullRequest={() => openPullRequest(run.id)}
           onDiscard={() => void discardRunWork(run.id)}
           onAnswer={(answer) => void answerQuestion(run.id, answer)}
         />
@@ -382,12 +384,14 @@ function Feed({
   run,
   onReview,
   onIntegrate,
+  onOpenPullRequest,
   onDiscard,
   onAnswer,
 }: {
   run: RunRecord;
   onReview: () => void;
   onIntegrate: () => void;
+  onOpenPullRequest: () => Promise<void>;
   onDiscard: () => void;
   onAnswer: (answer: string) => void;
 }) {
@@ -444,6 +448,7 @@ function Feed({
               run={run}
               onReview={onReview}
               onIntegrate={onIntegrate}
+              onOpenPullRequest={onOpenPullRequest}
               onDiscard={onDiscard}
             />
             <RunStats run={run} />
@@ -460,14 +465,23 @@ function Outcome({
   run,
   onReview,
   onIntegrate,
+  onOpenPullRequest,
   onDiscard,
 }: {
   run: RunRecord;
   onReview: () => void;
   onIntegrate: () => void;
+  onOpenPullRequest: () => Promise<void>;
   onDiscard: () => void;
 }) {
   const changed = run.changes.files_changed;
+  const [opening, setOpening] = useState(false);
+  // Only a GitHub project has a managed clone, and a run outlives its project's
+  // place in the sidebar.
+  const onGitHub = useStore(
+    (state) =>
+      run.managed_clone || bindingFor(state, run.project_id)?.source === "github",
+  );
 
   return (
     <div
@@ -511,15 +525,49 @@ function Outcome({
             </span>
             , in its own worktree. Nothing is on{" "}
             <span className="font-mono">{run.base_branch ?? "the base branch"}</span>{" "}
-            until you merge it.
+            until {run.managed_clone ? "a pull request is merged" : "you merge it"}.
           </p>
-          <Button size="sm" variant="primary" onClick={onIntegrate}>
-            Merge into {run.base_branch ?? "base"}
-          </Button>
+          {onGitHub && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={opening}
+              title="Pushes the branch to GitHub and opens a pull request"
+              onClick={async () => {
+                setOpening(true);
+                await onOpenPullRequest();
+                setOpening(false);
+              }}
+            >
+              {opening ? "Opening…" : "Open PR"}
+            </Button>
+          )}
+          {!run.managed_clone && (
+            <Button
+              size="sm"
+              variant={onGitHub ? "secondary" : "primary"}
+              onClick={onIntegrate}
+            >
+              Merge into {run.base_branch ?? "base"}
+            </Button>
+          )}
           <Button size="sm" variant="ghost" onClick={onDiscard}>
             Discard
           </Button>
         </div>
+      )}
+
+      {run.landing === "pull_request" && run.pr_url && (
+        <p className="mt-2 text-[11.5px] text-[var(--text-muted)]">
+          Pushed, and the worktree has been removed.{" "}
+          <button
+            className="underline"
+            style={{ color: "var(--accent-text)" }}
+            onClick={() => void api.openUrl(run.pr_url!)}
+          >
+            View pull request
+          </button>
+        </p>
       )}
 
       {run.landing === "merged" && (

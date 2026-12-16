@@ -8,6 +8,7 @@
 pub mod config;
 pub mod detect;
 pub mod flux;
+pub mod github;
 pub mod history;
 pub mod linear;
 pub mod model;
@@ -22,6 +23,7 @@ pub mod worktree;
 
 pub use config::{Isolation, ModelProfile, Pipeline, ProjectBinding, Role, RunnerKind, Settings};
 pub use flux::{FluxClient, FluxConfig, FluxError, FluxEvent, FluxWatcher};
+pub use github::{GitHubClient, GitHubConfig};
 pub use history::RunHistory;
 pub use linear::{LinearClient, LinearConfig};
 pub use model::{Epic, Priority, Project, SourceKind, Task, TaskStatus};

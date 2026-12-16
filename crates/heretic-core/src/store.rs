@@ -138,7 +138,10 @@ mod tests {
         settings.upsert_binding(ProjectBinding::new("proj1", "/tmp/two"));
 
         assert_eq!(settings.bindings.len(), 1);
-        assert_eq!(settings.bindings[0].repo_path.to_str().unwrap(), "/tmp/two");
+        assert_eq!(
+            settings.bindings[0].folder(),
+            Some(std::path::Path::new("/tmp/two"))
+        );
     }
 
     #[test]

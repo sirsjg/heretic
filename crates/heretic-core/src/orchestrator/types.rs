@@ -238,6 +238,17 @@ pub struct RunRecord {
     /// Absent on runs journalled before it was recorded.
     #[serde(default)]
     pub fork_point: Option<String>,
+    /// The checkout the branch lives in. Kept with the run because the
+    /// project's folder can be changed afterwards.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Whether that is Heretic's own clone, where merging would show nobody
+    /// anything and a pull request is the way to land the work.
+    #[serde(default)]
+    pub managed_clone: bool,
+    /// The pull request opened for the work.
+    #[serde(default)]
+    pub pr_url: Option<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
     /// The question the run is paused on, when its status is `Waiting`.
@@ -292,6 +303,8 @@ pub enum Landing {
     OnBranch,
     /// Merged into the base branch.
     Merged,
+    /// Pushed, with a pull request open for it.
+    PullRequest,
     /// Branch and worktree deleted.
     Discarded,
 }

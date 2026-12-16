@@ -10,6 +10,7 @@ import type {
   BoardView,
   Environment,
   FileChange,
+  GitHubStatus,
   HostProbe,
   ModelHost,
   ConnectionState,
@@ -17,6 +18,7 @@ import type {
   FluxEvent,
   Project,
   ProjectBinding,
+  Repository,
   RunCommit,
   RunRecord,
   Settings,
@@ -86,6 +88,51 @@ export const api = {
     return isDesktop()
       ? invoke("test_linear_connection")
       : { connected: true, error: null };
+  },
+
+  /** Read each GitHub connection's assigned issues once, to prove it works. */
+  async testGitHubConnections(): Promise<GitHubStatus[]> {
+    return isDesktop() ? invoke("test_github_connections") : [];
+  },
+
+  /** The accounts the GitHub CLI can act as, the active one first. */
+  async githubAccounts(): Promise<string[]> {
+    return isDesktop() ? invoke("github_accounts") : ["octocat"];
+  },
+
+  async listGitHubRepositories(): Promise<{
+    repositories: Repository[];
+    problems: string[];
+  }> {
+    return isDesktop()
+      ? invoke("list_github_repositories")
+      : { repositories: [], problems: [] };
+  },
+
+  /** Put a repository in the sidebar; returns its project id. */
+  async addGitHubProject(fullName: string): Promise<string> {
+    return isDesktop() ? invoke("add_github_project", { fullName }) : fullName;
+  },
+
+  async removeGitHubProject(projectId: string): Promise<void> {
+    if (isDesktop()) return invoke("remove_github_project", { projectId });
+  },
+
+  /** Check a folder suits a project; returns the checkout's top folder. */
+  async checkFolder(projectId: string, path: string): Promise<string> {
+    return isDesktop() ? invoke("check_folder", { projectId, path }) : path;
+  },
+
+  /** Push a finished run's branch and open a pull request; returns its URL. */
+  async openPullRequest(runId: string): Promise<string> {
+    if (!isDesktop()) throw new Error("Pull requests need the desktop app.");
+    return invoke("open_pull_request", { runId });
+  },
+
+  async openUrl(url: string): Promise<void> {
+    if (!isDesktop()) return void window.open(url, "_blank", "noopener");
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
   },
 
   /** Open a folder picker and return the chosen path, or null if dismissed. */
